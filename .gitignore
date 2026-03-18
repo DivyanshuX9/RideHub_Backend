@@ -1,0 +1,49 @@
+# ===== ENVIRONMENT & SECRETS =====
+.env
+.env.local
+.env.*
+*.pem
+*.key
+
+# ===== PYTHON =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# ===== VIRTUAL ENVIRONMENTS =====
+venv/
+.venv/
+env/
+ENV/
+.env/
+pip-wheel-metadata/
+
+# ===== BUILD / DIST =====
+dist/
+build/
+*.egg-info/
+*.egg
+.eggs/
+
+# ===== TESTING =====
+.pytest_cache/
+.coverage
+htmlcov/
+*.cover
+coverage.xml
+nosetests.xml
+
+# ===== MISC =====
+.DS_Store
+.idea/
+.vscode/
+*.suo
+*.sw?
+
+# ===== LOGS =====
+*.log
+logs/
