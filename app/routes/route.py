@@ -1,5 +1,4 @@
 import httpx
-import polyline as polyline_lib
 from fastapi import APIRouter, HTTPException
 from app.models.schemas import RouteRequest, RouteResponse
 
@@ -9,9 +8,7 @@ OSRM_BASE = "http://router.project-osrm.org/route/v1/driving"
 
 
 def _extract_state(name: str) -> str:
-    """Pull state-level token from a Nominatim display_name."""
     parts = [p.strip() for p in name.split(",")]
-    # State is typically 2nd from end (before country)
     return parts[-2].lower() if len(parts) >= 2 else ""
 
 
@@ -20,7 +17,7 @@ async def get_route(payload: RouteRequest):
     url = (
         f"{OSRM_BASE}/{payload.from_lon},{payload.from_lat}"
         f";{payload.to_lon},{payload.to_lat}"
-        f"?overview=full&geometries=polyline"
+        f"?overview=full&geometries=geojson"
     )
 
     async with httpx.AsyncClient(timeout=10) as client:
@@ -37,9 +34,8 @@ async def get_route(payload: RouteRequest):
     distance_km = round(route["distance"] / 1000, 2)
     duration_min = max(1, round(route["duration"] / 60))
 
-    # Decode Google-encoded polyline → [[lat, lon], ...]
-    coords = polyline_lib.decode(route["geometry"])
-    poly = [[lat, lon] for lat, lon in coords]
+    # GeoJSON coords are [lon, lat] — flip to [lat, lon]
+    poly = [[lat, lon] for lon, lat in route["geometry"]["coordinates"]]
 
     state_a = _extract_state(payload.from_name)
     state_b = _extract_state(payload.to_name)
