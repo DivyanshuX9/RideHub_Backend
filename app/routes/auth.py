@@ -1,7 +1,8 @@
 import hashlib
+import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from app.database import get_connection
+from app.database import supabase_headers, rest
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -17,43 +18,29 @@ class AuthRequest(BaseModel):
 
 @router.post("/signup")
 def signup(body: AuthRequest):
-    try:
-        conn = get_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT id FROM users WHERE username = %s", (body.username,))
-        if cur.fetchone():
+    with httpx.Client() as client:
+        # Check existing
+        r = client.get(rest("users"), headers=supabase_headers(),
+                       params={"username": f"eq.{body.username}", "select": "id"})
+        if r.json():
             raise HTTPException(status_code=409, detail="Username already taken")
-        cur.execute(
-            "INSERT INTO users (username, password_hash) VALUES (%s, %s) RETURNING id",
-            (body.username, _hash(body.password)),
-        )
-        user_id = cur.fetchone()[0]
-        conn.commit()
-        cur.close()
-        conn.close()
-        return {"id": str(user_id), "username": body.username}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        # Insert
+        r = client.post(rest("users"), headers=supabase_headers(),
+                        json={"username": body.username, "password_hash": _hash(body.password)})
+        if r.status_code not in (200, 201):
+            raise HTTPException(status_code=500, detail=r.text)
+        user = r.json()[0]
+        return {"id": str(user["id"]), "username": user["username"]}
 
 
 @router.post("/login")
 def login(body: AuthRequest):
-    try:
-        conn = get_connection()
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT id, username FROM users WHERE username = %s AND password_hash = %s",
-            (body.username, _hash(body.password)),
-        )
-        row = cur.fetchone()
-        cur.close()
-        conn.close()
-        if not row:
+    with httpx.Client() as client:
+        r = client.get(rest("users"), headers=supabase_headers(),
+                       params={"username": f"eq.{body.username}",
+                               "password_hash": f"eq.{_hash(body.password)}",
+                               "select": "id,username"})
+        rows = r.json()
+        if not rows:
             raise HTTPException(status_code=401, detail="Invalid username or password")
-        return {"id": str(row[0]), "username": row[1]}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return {"id": str(rows[0]["id"]), "username": rows[0]["username"]}

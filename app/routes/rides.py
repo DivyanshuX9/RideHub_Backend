@@ -1,7 +1,8 @@
 import math
+import httpx
 from fastapi import APIRouter, HTTPException
 from app.models.schemas import SearchRequest, RideOption
-from app.database import get_connection
+from app.database import supabase_headers, rest
 
 router = APIRouter(prefix="/rides", tags=["rides"])
 
@@ -32,33 +33,23 @@ def search_rides(payload: SearchRequest):
     if payload.from_lat and payload.from_lon and payload.to_lat and payload.to_lon:
         distance = round(_haversine(payload.from_lat, payload.from_lon, payload.to_lat, payload.to_lon), 2)
     else:
-        distance = 10.0  # fallback
+        distance = 10.0
 
     results = []
     for ride in RIDE_CATALOG:
         price = round(ride["base"] + ride["per_km"] * distance, 2)
         eta = max(1, round((distance / ride["speed"]) * 60))
         results.append(RideOption(
-            id=ride["id"],
-            service=ride["service"],
-            type=ride["type"],
-            estimated_time=eta,
-            estimated_price=price,
-            distance=distance,
-            eco_friendly=ride["eco"],
-            is_public=ride["public"],
+            id=ride["id"], service=ride["service"], type=ride["type"],
+            estimated_time=eta, estimated_price=price, distance=distance,
+            eco_friendly=ride["eco"], is_public=ride["public"],
         ))
 
+    # Log search (best effort)
     try:
-        conn = get_connection()
-        cur = conn.cursor()
-        cur.execute(
-            "INSERT INTO searches (from_location, to_location) VALUES (%s, %s)",
-            (payload.from_location, payload.to_location),
-        )
-        conn.commit()
-        cur.close()
-        conn.close()
+        with httpx.Client() as client:
+            client.post(rest("searches"), headers=supabase_headers(),
+                        json={"from_location": payload.from_location, "to_location": payload.to_location})
     except Exception:
         pass
 
