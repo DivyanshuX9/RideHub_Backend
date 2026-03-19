@@ -1,7 +1,7 @@
 import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.routes import rides, bookings, route
+from app.routes import rides, bookings, route, auth
 
 app = FastAPI(title="RideHub API", version="1.0.0")
 
@@ -18,6 +18,7 @@ app.add_middleware(
 app.include_router(route.router)
 app.include_router(rides.router)
 app.include_router(bookings.router)
+app.include_router(auth.router)
 
 
 @app.get("/health")
