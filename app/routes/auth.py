@@ -11,6 +11,7 @@ pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+BACKEND_URL = os.getenv("BACKEND_URL", "https://ridehub-backend-o9o8.onrender.com")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
 
 
@@ -54,7 +55,7 @@ def google_login():
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         raise HTTPException(status_code=501, detail="Google OAuth not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.")
     
-    redirect_uri = f"{FRONTEND_URL.rstrip('/')}/api/auth/google/callback"
+    redirect_uri = f"{BACKEND_URL}/auth/google/callback"
     params = (
         f"client_id={GOOGLE_CLIENT_ID}"
         f"&redirect_uri={redirect_uri}"
@@ -83,7 +84,7 @@ def google_callback(code: str = None, error: str = None):
                 "code": code,
                 "client_id": GOOGLE_CLIENT_ID,
                 "client_secret": GOOGLE_CLIENT_SECRET,
-                "redirect_uri": f"{FRONTEND_URL.rstrip('/')}/api/auth/google/callback",
+                "redirect_uri": f"{BACKEND_URL}/auth/google/callback",
                 "grant_type": "authorization_code",
             })
             if not token_res.is_success:
