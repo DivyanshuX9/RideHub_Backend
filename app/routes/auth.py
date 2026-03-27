@@ -88,7 +88,8 @@ def google_callback(code: str = None, error: str = None):
                 "grant_type": "authorization_code",
             })
             if not token_res.is_success:
-                return RedirectResponse(f"{FRONTEND_URL}/login?error=token_exchange_failed")
+                err_body = token_res.text[:200]
+                return RedirectResponse(f"{FRONTEND_URL}/login?error=token_exchange_failed&detail={err_body}")
             
             access_token = token_res.json().get("access_token")
             if not access_token:
