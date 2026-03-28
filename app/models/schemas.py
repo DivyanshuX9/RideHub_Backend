@@ -1,12 +1,12 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 
 
 class RouteRequest(BaseModel):
-    from_lat: float
-    from_lon: float
-    to_lat: float
-    to_lon: float
+    from_lat: float = Field(..., ge=-90, le=90)
+    from_lon: float = Field(..., ge=-180, le=180)
+    to_lat: float = Field(..., ge=-90, le=90)
+    to_lon: float = Field(..., ge=-180, le=180)
     from_name: str = ""
     to_name: str = ""
 
@@ -14,17 +14,17 @@ class RouteRequest(BaseModel):
 class RouteResponse(BaseModel):
     distance_km: float
     duration_min: int
-    polyline: list[list[float]]   # [[lat, lon], ...]
+    polyline: list[list[float]]
     is_interstate: bool
 
 
 class SearchRequest(BaseModel):
-    from_location: str
-    to_location: str
-    from_lat: Optional[float] = None
-    from_lon: Optional[float] = None
-    to_lat: Optional[float] = None
-    to_lon: Optional[float] = None
+    from_location: str = Field(..., min_length=1, max_length=200)
+    to_location: str = Field(..., min_length=1, max_length=200)
+    from_lat: Optional[float] = Field(None, ge=-90, le=90)
+    from_lon: Optional[float] = Field(None, ge=-180, le=180)
+    to_lat: Optional[float] = Field(None, ge=-90, le=90)
+    to_lon: Optional[float] = Field(None, ge=-180, le=180)
 
 
 class RideOption(BaseModel):
@@ -40,12 +40,12 @@ class RideOption(BaseModel):
 
 class Booking(BaseModel):
     id: Optional[str] = None
-    user_id: str
-    from_location: str
-    to_location: str
-    service: str
-    ride_type: str
-    price: float
-    distance: float
-    duration: int
+    user_id: str = Field(..., min_length=1, max_length=100)
+    from_location: str = Field(..., min_length=1, max_length=200)
+    to_location: str = Field(..., min_length=1, max_length=200)
+    service: str = Field(..., min_length=1, max_length=50)
+    ride_type: str = Field(..., min_length=1, max_length=50)
+    price: float = Field(..., ge=0)
+    distance: float = Field(..., ge=0)
+    duration: int = Field(..., ge=0)
     status: str = "scheduled"

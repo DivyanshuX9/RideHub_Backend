@@ -14,7 +14,7 @@ def create_booking(booking: Booking):
         r = client.post(rest("bookings"), headers=supabase_headers(),
                         json=booking.model_dump())
         if r.status_code not in (200, 201):
-            raise HTTPException(status_code=500, detail=r.text)
+            raise HTTPException(status_code=500, detail="Failed to create booking")
         return r.json()[0]
 
 
@@ -24,5 +24,5 @@ def get_bookings(user_id: str):
         r = client.get(rest("bookings"), headers=supabase_headers(),
                        params={"user_id": f"eq.{user_id}", "order": "id.desc"})
         if r.status_code != 200:
-            raise HTTPException(status_code=500, detail=r.text)
+            raise HTTPException(status_code=500, detail="Failed to fetch bookings")
         return r.json()

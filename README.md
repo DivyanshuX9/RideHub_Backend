@@ -56,7 +56,9 @@ GET /auth/google/callback
   → exchange code for access_token
   → GET userinfo from Google
   → upsert user in Supabase
-  → redirect to frontend with ?google_id=&google_username=
+  → loginWithGoogle() updates React context
+  → redirect to frontend /login?google_id=&google_username=
+  → frontend redirects to /profile
 
 
 Route Flow Detail:
@@ -218,8 +220,8 @@ backend/
 
 ```bash
 # 1. Clone
-git clone https://github.com/your-username/ridehub.git
-cd ridehub/backend
+git clone https://github.com/DivyanshuX9/RideHub.git
+cd RideHub/backend
 
 # 2. Create virtual environment
 python -m venv venv
@@ -232,6 +234,7 @@ pip install -r requirements.txt
 # 4. Configure
 cp .env.example .env
 # Fill in DATABASE_URL, SUPABASE_URL, SUPABASE_SERVICE_KEY
+# For local dev set BACKEND_URL=http://localhost:8000 and FRONTEND_URL=http://localhost:3000
 
 # 5. Run
 uvicorn main:app --reload
