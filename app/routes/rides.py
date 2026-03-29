@@ -1,10 +1,13 @@
 import math
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from slowapi import Limiter
+from slowapi.util import get_remote_address
 from app.models.schemas import SearchRequest, RideOption
 from app.database import supabase_headers, rest
 
 router = APIRouter(prefix="/rides", tags=["rides"])
+limiter = Limiter(key_func=get_remote_address)
 
 RIDE_CATALOG = [
     {"id": "1", "service": "Uber",   "type": "UberX",  "base": 30.0, "per_km": 12.0, "speed": 35, "eco": False, "public": False},
@@ -26,7 +29,8 @@ def _haversine(lat1, lon1, lat2, lon2) -> float:
 
 
 @router.post("/search", response_model=list[RideOption])
-def search_rides(payload: SearchRequest):
+@limiter.limit("30/minute")
+def search_rides(request: Request, payload: SearchRequest):
     if not payload.from_location or not payload.to_location:
         raise HTTPException(status_code=400, detail="Both locations required")
 
