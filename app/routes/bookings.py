@@ -1,14 +1,18 @@
 import uuid
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from slowapi import Limiter
+from slowapi.util import get_remote_address
 from app.models.schemas import Booking
 from app.database import supabase_headers, rest
 
 router = APIRouter(prefix="/bookings", tags=["bookings"])
+limiter = Limiter(key_func=get_remote_address)
 
 
 @router.post("/", response_model=Booking)
-def create_booking(booking: Booking):
+@limiter.limit("10/minute")
+def create_booking(request: Request, booking: Booking):
     booking.id = str(uuid.uuid4())
     with httpx.Client() as client:
         r = client.post(rest("bookings"), headers=supabase_headers(),
