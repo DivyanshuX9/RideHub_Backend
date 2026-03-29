@@ -2,11 +2,15 @@ import os
 import secrets
 import httpx
 from urllib.parse import urlencode
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from passlib.context import CryptContext
 from pydantic import BaseModel, Field
+from slowapi import Limiter
+from slowapi.util import get_remote_address
 from app.database import supabase_headers, rest
+
+limiter = Limiter(key_func=get_remote_address)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -23,7 +27,8 @@ class AuthRequest(BaseModel):
 
 
 @router.post("/signup")
-def signup(body: AuthRequest):
+@limiter.limit("3/minute")
+def signup(request: Request, body: AuthRequest):
     with httpx.Client() as client:
         r = client.get(rest("users"), headers=supabase_headers(),
                        params={"username": f"eq.{body.username}", "select": "id"})
@@ -40,7 +45,8 @@ def signup(body: AuthRequest):
 
 
 @router.post("/login")
-def login(body: AuthRequest):
+@limiter.limit("5/minute")
+def login(request: Request, body: AuthRequest):
     with httpx.Client() as client:
         r = client.get(rest("users"), headers=supabase_headers(),
                        params={"username": f"eq.{body.username}", "select": "id,username,password_hash"})
@@ -53,7 +59,8 @@ def login(body: AuthRequest):
 
 
 @router.get("/google")
-def google_login():
+@limiter.limit("10/minute")
+def google_login(request: Request):
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         raise HTTPException(status_code=501, detail="Google OAuth not configured")
 
