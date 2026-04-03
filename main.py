@@ -8,8 +8,10 @@ from slowapi.errors import RateLimitExceeded
 from app.routes import rides, bookings, route, auth
 
 # Fail fast if critical env vars are missing
-if not os.getenv("SUPABASE_URL") or not os.getenv("SUPABASE_SERVICE_KEY"):
-    print("ERROR: SUPABASE_URL and SUPABASE_SERVICE_KEY must be set", file=sys.stderr)
+_required = ["SUPABASE_URL", "SUPABASE_SERVICE_KEY", "SESSION_SECRET"]
+_missing = [v for v in _required if not os.getenv(v)]
+if _missing:
+    print(f"ERROR: Missing required env vars: {', '.join(_missing)}", file=sys.stderr)
     sys.exit(1)
 
 limiter = Limiter(key_func=get_remote_address)
@@ -24,7 +26,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
+    allow_headers=["Content-Type", "Authorization", "X-User-Id"],
 )
 
 app.include_router(route.router)

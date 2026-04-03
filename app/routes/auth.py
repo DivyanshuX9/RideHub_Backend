@@ -1,4 +1,6 @@
 import os
+import hmac
+import hashlib
 import secrets
 import httpx
 from urllib.parse import urlencode
@@ -15,10 +17,29 @@ limiter = Limiter(key_func=get_remote_address)
 router = APIRouter(prefix="/auth", tags=["auth"])
 pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_ID  = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
-BACKEND_URL = os.getenv("BACKEND_URL", "https://ridehub-backend-o9o8.onrender.com")
+BACKEND_URL  = os.getenv("BACKEND_URL",  "https://ridehub-backend-o9o8.onrender.com")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
+SESSION_SECRET = os.getenv("SESSION_SECRET", secrets.token_hex(32))
+
+
+def _make_token(user_id: str) -> str:
+    """Create an HMAC-signed session token: <user_id>.<signature>"""
+    sig = hmac.new(SESSION_SECRET.encode(), user_id.encode(), hashlib.sha256).hexdigest()
+    return f"{user_id}.{sig}"
+
+
+def verify_token(token: str) -> str:
+    """Verify token and return user_id, or raise 401."""
+    try:
+        user_id, sig = token.rsplit(".", 1)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid session token")
+    expected = hmac.new(SESSION_SECRET.encode(), user_id.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        raise HTTPException(status_code=401, detail="Invalid session token")
+    return user_id
 
 
 class AuthRequest(BaseModel):
@@ -41,7 +62,8 @@ def signup(request: Request, body: AuthRequest):
         if r.status_code not in (200, 201):
             raise HTTPException(status_code=500, detail="Failed to create user")
         user = r.json()[0]
-        return {"id": str(user["id"]), "username": user["username"]}
+        uid = str(user["id"])
+        return {"id": uid, "username": user["username"], "session_token": _make_token(uid)}
 
 
 @router.post("/login")
@@ -55,7 +77,8 @@ def login(request: Request, body: AuthRequest):
         rows = r.json()
         if not rows or not pwd_ctx.verify(body.password, rows[0]["password_hash"]):
             raise HTTPException(status_code=401, detail="Invalid username or password")
-        return {"id": str(rows[0]["id"]), "username": rows[0]["username"]}
+        uid = str(rows[0]["id"])
+        return {"id": uid, "username": rows[0]["username"], "session_token": _make_token(uid)}
 
 
 @router.get("/google")
@@ -129,7 +152,7 @@ def google_callback(code: str = None, error: str = None, state: str = None):
                 user = r.json()[0]
 
             return RedirectResponse(
-                f"{FRONTEND_URL}/login?google_id={user['id']}&google_username={user['username']}"
+                f"{FRONTEND_URL}/login?google_id={user['id']}&google_username={user['username']}&session_token={_make_token(str(user['id']))}"
             )
     except Exception:
         return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")

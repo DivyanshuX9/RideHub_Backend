@@ -1,7 +1,10 @@
 # ===== ENVIRONMENT & SECRETS =====
 .env
 .env.local
-.env.*
+.env.production
+.env.development
+.env.test
+# Note: .env.example is intentionally NOT ignored — it's safe to commit
 *.pem
 *.key
 
