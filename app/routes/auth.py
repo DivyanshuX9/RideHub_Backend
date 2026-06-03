@@ -2,11 +2,11 @@ import os
 import hmac
 import hashlib
 import secrets
+import bcrypt
 import httpx
 from urllib.parse import urlencode
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
-from passlib.context import CryptContext
 from pydantic import BaseModel, Field
 from slowapi import Limiter
 from slowapi.util import get_remote_address
@@ -15,13 +15,20 @@ from app.database import supabase_headers, rest
 limiter = Limiter(key_func=get_remote_address)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 GOOGLE_CLIENT_ID  = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 BACKEND_URL  = os.getenv("BACKEND_URL",  "https://ridehub-backend-o9o8.onrender.com")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
 SESSION_SECRET = os.getenv("SESSION_SECRET", secrets.token_hex(32))
+
+
+def _hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
+def _verify_password(password: str, hashed: str) -> bool:
+    return bcrypt.checkpw(password.encode(), hashed.encode())
 
 
 def _make_token(user_id: str) -> str:
@@ -58,7 +65,7 @@ def signup(request: Request, body: AuthRequest):
         if r.json():
             raise HTTPException(status_code=409, detail="Username already taken")
         r = client.post(rest("users"), headers=supabase_headers(),
-                        json={"username": body.username, "password_hash": pwd_ctx.hash(body.password)})
+                        json={"username": body.username, "password_hash": _hash_password(body.password)})
         if r.status_code not in (200, 201):
             raise HTTPException(status_code=500, detail="Failed to create user")
         user = r.json()[0]
@@ -75,7 +82,7 @@ def login(request: Request, body: AuthRequest):
         if r.status_code != 200:
             raise HTTPException(status_code=500, detail="Database error")
         rows = r.json()
-        if not rows or not pwd_ctx.verify(body.password, rows[0]["password_hash"]):
+        if not rows or not _verify_password(body.password, rows[0]["password_hash"]):
             raise HTTPException(status_code=401, detail="Invalid username or password")
         uid = str(rows[0]["id"])
         return {"id": uid, "username": rows[0]["username"], "session_token": _make_token(uid)}
@@ -146,7 +153,7 @@ def google_callback(code: str = None, error: str = None, state: str = None):
                 user = rows[0]
             else:
                 r = client.post(rest("users"), headers=supabase_headers(),
-                                json={"username": username, "password_hash": pwd_ctx.hash(os.urandom(16).hex())})
+                                json={"username": username, "password_hash": _hash_password(os.urandom(16).hex())})
                 if r.status_code not in (200, 201):
                     return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
                 user = r.json()[0]
