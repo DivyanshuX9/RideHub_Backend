@@ -1,10 +1,14 @@
 import os
 import hmac
 import hashlib
+import json
 import secrets
-import bcrypt
+import time
 import httpx
+from collections import defaultdict, deque
 from urllib.parse import urlencode
+from urllib.error import HTTPError, URLError
+from urllib.request import Request as UrlRequest, urlopen
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
@@ -14,17 +18,60 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 GOOGLE_CLIENT_ID  = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
-BACKEND_URL  = os.getenv("BACKEND_URL",  "https://ridehub-backend-o9o8.onrender.com")
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
+BACKEND_URL  = os.getenv("BACKEND_URL",  "https://backend-six-snowy-71.vercel.app").strip().rstrip("/")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://ride-hub-rho.vercel.app").strip().rstrip("/")
 SESSION_SECRET = os.getenv("SESSION_SECRET", secrets.token_hex(32))
+_rate_buckets = defaultdict(deque)
+
+
+def _client_ip(request: Request) -> str:
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    if forwarded_for:
+        return forwarded_for.split(",", 1)[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _check_rate_limit(request: Request, key: str, limit: int, window_seconds: int) -> None:
+    now = time.monotonic()
+    bucket_key = f"{key}:{_client_ip(request)}"
+    bucket = _rate_buckets[bucket_key]
+    while bucket and now - bucket[0] > window_seconds:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        raise HTTPException(status_code=429, detail="Too many attempts. Please try again later.")
+    bucket.append(now)
+
+
+def _supabase_request(method: str, path: str, params: dict | None = None, body: dict | None = None):
+    url = rest(path)
+    if params:
+        url = f"{url}?{urlencode(params)}"
+
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = UrlRequest(url, data=data, headers=supabase_headers(), method=method)
+    try:
+        with urlopen(req, timeout=10) as response:
+            raw = response.read().decode("utf-8")
+            return response.status, json.loads(raw) if raw else None
+    except HTTPError as exc:
+        return exc.code, None
+    except URLError:
+        raise HTTPException(status_code=503, detail="Database connection unavailable")
 
 
 def _hash_password(password: str) -> str:
-    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+    salt = secrets.token_hex(16)
+    key = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 260000).hex()
+    return f"{salt}:{key}"
 
 
-def _verify_password(password: str, hashed: str) -> bool:
-    return bcrypt.checkpw(password.encode(), hashed.encode())
+def _verify_password(password: str, stored: str) -> bool:
+    try:
+        salt, key = stored.split(":")
+        expected = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 260000).hex()
+        return hmac.compare_digest(expected, key)
+    except Exception:
+        return False
 
 
 def _make_token(user_id: str) -> str:
@@ -51,39 +98,49 @@ class AuthRequest(BaseModel):
 
 
 @router.post("/signup")
-def signup(request: Request, body: AuthRequest):
-    with httpx.Client() as client:
-        r = client.get(rest("users"), headers=supabase_headers(),
-                       params={"username": f"eq.{body.username}", "select": "id"})
-        if r.status_code != 200:
-            raise HTTPException(status_code=500, detail="Database error")
-        if r.json():
-            raise HTTPException(status_code=409, detail="Username already taken")
-        r = client.post(rest("users"), headers=supabase_headers(),
-                        json={"username": body.username, "password_hash": _hash_password(body.password)})
-        if r.status_code not in (200, 201):
-            raise HTTPException(status_code=500, detail="Failed to create user")
-        user = r.json()[0]
-        uid = str(user["id"])
-        return {"id": uid, "username": user["username"], "session_token": _make_token(uid)}
+async def signup(request: Request, body: AuthRequest):
+    _check_rate_limit(request, "signup", limit=5, window_seconds=60)
+    status, rows = _supabase_request(
+        "GET",
+        "users",
+        params={"username": f"eq.{body.username}", "select": "id"},
+    )
+    if status != 200:
+        raise HTTPException(status_code=500, detail="Database error")
+    if rows:
+        raise HTTPException(status_code=409, detail="Username already taken")
+
+    status, created = _supabase_request(
+        "POST",
+        "users",
+        body={"username": body.username, "password_hash": _hash_password(body.password)},
+    )
+    if status not in (200, 201) or not created:
+        raise HTTPException(status_code=500, detail="Failed to create user")
+    user = created[0]
+    uid = str(user["id"])
+    return {"id": uid, "username": user["username"], "session_token": _make_token(uid)}
 
 
 @router.post("/login")
-def login(request: Request, body: AuthRequest):
-    with httpx.Client() as client:
-        r = client.get(rest("users"), headers=supabase_headers(),
-                       params={"username": f"eq.{body.username}", "select": "id,username,password_hash"})
-        if r.status_code != 200:
-            raise HTTPException(status_code=500, detail="Database error")
-        rows = r.json()
-        if not rows or not _verify_password(body.password, rows[0]["password_hash"]):
-            raise HTTPException(status_code=401, detail="Invalid username or password")
-        uid = str(rows[0]["id"])
-        return {"id": uid, "username": rows[0]["username"], "session_token": _make_token(uid)}
+async def login(request: Request, body: AuthRequest):
+    _check_rate_limit(request, "login", limit=5, window_seconds=60)
+    status, rows = _supabase_request(
+        "GET",
+        "users",
+        params={"username": f"eq.{body.username}", "select": "id,username,password_hash"},
+    )
+    if status != 200:
+        raise HTTPException(status_code=500, detail="Database error")
+    if not rows or not _verify_password(body.password, rows[0]["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    uid = str(rows[0]["id"])
+    return {"id": uid, "username": rows[0]["username"], "session_token": _make_token(uid)}
 
 
 @router.get("/google")
-def google_login(request: Request):
+async def google_login(request: Request):
+    _check_rate_limit(request, "google", limit=20, window_seconds=60)
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         raise HTTPException(status_code=501, detail="Google OAuth not configured")
 
@@ -100,7 +157,7 @@ def google_login(request: Request):
 
 
 @router.get("/google/callback")
-def google_callback(code: str = None, error: str = None, state: str = None):
+async def google_callback(code: str = None, error: str = None, state: str = None):
     if error:
         return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_denied")
 
@@ -111,8 +168,8 @@ def google_callback(code: str = None, error: str = None, state: str = None):
         return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
     try:
-        with httpx.Client() as client:
-            token_res = client.post("https://oauth2.googleapis.com/token", data={
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            token_res = await client.post("https://oauth2.googleapis.com/token", data={
                 "code": code,
                 "client_id": GOOGLE_CLIENT_ID,
                 "client_secret": GOOGLE_CLIENT_SECRET,
@@ -126,8 +183,8 @@ def google_callback(code: str = None, error: str = None, state: str = None):
             if not access_token:
                 return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
-            user_res = client.get("https://www.googleapis.com/oauth2/v2/userinfo",
-                                  headers={"Authorization": f"Bearer {access_token}"})
+            user_res = await client.get("https://www.googleapis.com/oauth2/v2/userinfo",
+                                        headers={"Authorization": f"Bearer {access_token}"})
             if not user_res.is_success:
                 return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
@@ -138,18 +195,25 @@ def google_callback(code: str = None, error: str = None, state: str = None):
 
             username = email.split("@")[0][:50]
 
-            r = client.get(rest("users"), headers=supabase_headers(),
-                           params={"username": f"eq.{username}", "select": "id,username"})
-            rows = r.json()
+            status, rows = _supabase_request(
+                "GET",
+                "users",
+                params={"username": f"eq.{username}", "select": "id,username"},
+            )
+            if status != 200:
+                return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
             if rows:
                 user = rows[0]
             else:
-                r = client.post(rest("users"), headers=supabase_headers(),
-                                json={"username": username, "password_hash": _hash_password(os.urandom(16).hex())})
-                if r.status_code not in (200, 201):
+                status, created = _supabase_request(
+                    "POST",
+                    "users",
+                    body={"username": username, "password_hash": _hash_password(os.urandom(16).hex())},
+                )
+                if status not in (200, 201) or not created:
                     return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
-                user = r.json()[0]
+                user = created[0]
 
             return RedirectResponse(
                 f"{FRONTEND_URL}/login?google_id={user['id']}&google_username={user['username']}&session_token={_make_token(str(user['id']))}"

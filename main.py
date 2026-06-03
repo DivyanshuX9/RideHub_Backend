@@ -13,12 +13,24 @@ if _missing:
 
 app = FastAPI(title="RideHub API", version="1.0.0")
 
-_origins_env = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000")
-allowed_origins = [o.strip() for o in _origins_env.split(",")]
+_default_origins = "http://localhost:3000,https://ride-hub-rho.vercel.app"
+_origins_env = os.getenv("ALLOWED_ORIGINS", _default_origins)
+
+
+def _normalize_origin(origin: str) -> str:
+    return origin.strip().rstrip("/")
+
+
+allowed_origins = [
+    origin
+    for origin in (_normalize_origin(o) for o in _origins_env.split(","))
+    if origin
+]
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
+    allow_origin_regex=r"https://ride-hub-[a-z0-9-]+\.vercel\.app",
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-User-Id"],
 )

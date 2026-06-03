@@ -4,8 +4,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-SUPABASE_URL = os.getenv("SUPABASE_URL")        # e.g. https://lribqnevblshnblqkegi.supabase.co
-SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY") # service_role key
+SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")        # e.g. https://lribqnevblshnblqkegi.supabase.co
+SUPABASE_KEY = (os.getenv("SUPABASE_SERVICE_KEY") or "").strip() # service_role key
 
 
 def supabase_headers():

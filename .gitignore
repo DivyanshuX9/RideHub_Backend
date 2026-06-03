@@ -50,3 +50,8 @@ nosetests.xml
 # ===== LOGS =====
 *.log
 logs/
+
+# ===== OTHERS =====
+COMMIT_ROADMAP.md
+
+.vercel
