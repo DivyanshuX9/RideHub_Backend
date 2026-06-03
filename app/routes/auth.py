@@ -8,11 +8,7 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
-from slowapi import Limiter
-from slowapi.util import get_remote_address
 from app.database import supabase_headers, rest
-
-limiter = Limiter(key_func=get_remote_address)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -55,7 +51,6 @@ class AuthRequest(BaseModel):
 
 
 @router.post("/signup")
-@limiter.limit("3/minute")
 def signup(request: Request, body: AuthRequest):
     with httpx.Client() as client:
         r = client.get(rest("users"), headers=supabase_headers(),
@@ -74,7 +69,6 @@ def signup(request: Request, body: AuthRequest):
 
 
 @router.post("/login")
-@limiter.limit("5/minute")
 def login(request: Request, body: AuthRequest):
     with httpx.Client() as client:
         r = client.get(rest("users"), headers=supabase_headers(),
@@ -89,7 +83,6 @@ def login(request: Request, body: AuthRequest):
 
 
 @router.get("/google")
-@limiter.limit("10/minute")
 def google_login(request: Request):
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         raise HTTPException(status_code=501, detail="Google OAuth not configured")

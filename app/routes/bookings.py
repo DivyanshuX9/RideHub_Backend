@@ -2,13 +2,10 @@ import uuid
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Header
 from typing import Optional
-from slowapi import Limiter
-from slowapi.util import get_remote_address
 from app.models.schemas import Booking
 from app.database import supabase_headers, rest
 
 router = APIRouter(prefix="/bookings", tags=["bookings"])
-limiter = Limiter(key_func=get_remote_address)
 
 
 def _resolve_user(x_user_id: Optional[str]) -> str:
@@ -19,7 +16,6 @@ def _resolve_user(x_user_id: Optional[str]) -> str:
 
 
 @router.post("/", response_model=Booking)
-@limiter.limit("10/minute")
 def create_booking(
     request: Request,
     booking: Booking,
@@ -39,7 +35,6 @@ def create_booking(
 
 
 @router.get("/{user_id}", response_model=list[Booking])
-@limiter.limit("30/minute")
 def get_bookings(
     request: Request,
     user_id: str,
