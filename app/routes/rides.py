@@ -26,8 +26,10 @@ def _haversine(lat1, lon1, lat2, lon2) -> float:
 
 
 async def _log_search(from_loc: str, to_loc: str):
+    if os.getenv("DISABLE_SEARCH_LOGGING", "").lower() in ("1", "true"):
+        return
     try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
+        async with httpx.AsyncClient(timeout=2.0) as client:
             await client.post(
                 rest("searches"),
                 headers=supabase_headers(),

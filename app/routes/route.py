@@ -24,8 +24,8 @@ OSRM_HOSTS = [
 
 
 def _extract_state(name: str) -> str:
-    parts = [p.strip() for p in name.split(",")]
-    return parts[-2].lower() if len(parts) >= 2 else ""
+    parts = [p.strip().lower() for p in (name or "").split(",") if p.strip()]
+    return parts[-2] if len(parts) >= 2 else ""
 
 
 def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -182,12 +182,3 @@ async def get_route(payload: RouteRequest):
         polyline=poly,
         is_interstate=is_interstate,
     )
-
-
-@router.get("/config")
-async def get_route_config():
-    """Safe configuration endpoint: NEVER exposes raw secrets or sensitive environment variables."""
-    return {
-        "google_maps_configured": bool(GOOGLE_MAPS_KEY),
-        "fallback_provider": "leaflet",
-    }

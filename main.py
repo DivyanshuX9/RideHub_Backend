@@ -1,11 +1,15 @@
 import os
 import sys
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.routes import rides, bookings, route, auth
 
 # Fail fast if critical env vars are missing
-_required = ["SUPABASE_URL", "SUPABASE_SERVICE_KEY", "SESSION_SECRET"]
+_required = ["SUPABASE_URL", "SUPABASE_SERVICE_KEY"]
 _missing = [v for v in _required if not os.getenv(v)]
 if _missing:
     print(f"ERROR: Missing required env vars: {', '.join(_missing)}", file=sys.stderr)

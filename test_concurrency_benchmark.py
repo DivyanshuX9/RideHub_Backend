@@ -1,9 +1,12 @@
+import os
 import time
 import statistics
 import concurrent.futures
-from unittest.mock import MagicMock
+
+os.environ["DISABLE_SEARCH_LOGGING"] = "1"
+
+from fastapi import HTTPException
 from app.routes.rides import RIDE_CATALOG, _haversine
-from app.routes.route import decode_polyline, _extract_state
 from app.routes.bookings import _resolve_user
 from app.routes.auth import (
     _make_token,
@@ -57,7 +60,7 @@ def test_auth_security():
 
 
 def test_bookings_authorization():
-    print("\n============= BOOKINGS AUTHORIZATION TESTS =============", flush=True)
+    print("\n============= BOOKINGS AUTHORIZATION & IDOR TESTS =============", flush=True)
     valid_token = _make_token("user_abc")
 
     # 1. Valid bearer token
@@ -74,10 +77,24 @@ def test_bookings_authorization():
     try:
         _resolve_user("victim_user", f"Bearer {valid_token}")
         assert False, "Impersonation attempt should have been rejected"
-    except Exception:
-        print("[PASS] Impersonation attack (spoofed X-User-Id) rejected with 403", flush=True)
+    except HTTPException as exc:
+        assert exc.status_code == 403
+        print("[PASS] Impersonation attack (spoofed X-User-Id with attacker token) rejected with 403", flush=True)
 
-    # 4. Guest user allowed
+    # 4. IDOR Attack Attempt: Spoofed X-User-Id with NO token
+    try:
+        _resolve_user("victim_user", None)
+        assert False, "Unauthenticated X-User-Id should have been rejected"
+    except HTTPException as exc:
+        assert exc.status_code == 401
+        print("[PASS] IDOR attack attempt (spoofed X-User-Id without token) rejected with 401", flush=True)
+
+    # 5. Cookie-based session authentication
+    res = _resolve_user(None, None, cookie_token=valid_token)
+    assert res == "user_abc"
+    print("[PASS] Cookie-based session authentication resolved correctly", flush=True)
+
+    # 6. Guest user allowed
     assert _resolve_user("guest", None) == "guest"
     print("[PASS] Guest user access handled", flush=True)
 
@@ -125,17 +142,6 @@ def benchmark_threaded(name: str, fn, concurrency: int, total_calls: int):
     print(f"Latency p95:      {p95:.3f} ms", flush=True)
     print(f"Latency p99:      {p99:.3f} ms", flush=True)
 
-    return {
-        "name": name,
-        "concurrency": concurrency,
-        "total": total_calls,
-        "rps": rps,
-        "p50_ms": p50,
-        "p95_ms": p95,
-        "p99_ms": p99,
-        "avg_ms": avg,
-    }
-
 
 def compute_ride_search(payload: SearchRequest) -> list[RideOption]:
     if payload.from_lat and payload.from_lon and payload.to_lat and payload.to_lon:
@@ -155,7 +161,7 @@ def compute_ride_search(payload: SearchRequest) -> list[RideOption]:
     return results
 
 
-def run_all_benchmarks():
+def run_all():
     test_auth_security()
     test_bookings_authorization()
 
@@ -170,17 +176,21 @@ def run_all_benchmarks():
         to_lon=77.0878,
     )
 
-    # Benchmark Ride Search across concurrency levels 10, 50, 100, 250
-    for c in [10, 50, 100, 250]:
-        benchmark_threaded(f"Rides Search Engine", lambda: compute_ride_search(payload), concurrency=c, total_calls=500)
+    # Benchmark Ride Search across concurrency levels 10, 50, 100, 250, 500
+    for c in [10, 50, 100, 250, 500]:
+        benchmark_threaded(f"Rides Search Engine", lambda: compute_ride_search(payload), concurrency=c, total_calls=1000)
 
-    # Benchmark Token Authentication across concurrency levels 50, 100, 250
+    # Benchmark Token Authentication across concurrency levels 50, 100, 250, 500
     sample_token = _make_token("user_12345")
-    for c in [50, 100, 250]:
-        benchmark_threaded(f"HMAC Token Authentication", lambda: verify_token(sample_token), concurrency=c, total_calls=1000)
+    for c in [50, 100, 250, 500]:
+        benchmark_threaded(f"HMAC Token Authentication", lambda: verify_token(sample_token), concurrency=c, total_calls=2000)
 
-    print("\n================ ALL BENCHMARKS COMPLETED ================", flush=True)
+    # Benchmark Bookings Authorization resolution across concurrency levels 50, 100, 250, 500
+    for c in [50, 100, 250, 500]:
+        benchmark_threaded(f"Bookings Auth & IDOR Check", lambda: _resolve_user("user_12345", f"Bearer {sample_token}"), concurrency=c, total_calls=2000)
+
+    print("\n================ ALL TESTS & BENCHMARKS COMPLETED ================", flush=True)
 
 
 if __name__ == "__main__":
-    run_all_benchmarks()
+    run_all()

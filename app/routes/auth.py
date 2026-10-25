@@ -20,8 +20,9 @@ GOOGLE_CLIENT_ID  = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 BACKEND_URL  = os.getenv("BACKEND_URL",  "https://backend-six-snowy-71.vercel.app").strip().rstrip("/")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://ride-hub-rho.vercel.app").strip().rstrip("/")
-SESSION_SECRET = os.getenv("SESSION_SECRET", secrets.token_hex(32))
+SESSION_SECRET = os.getenv("SESSION_SECRET") or "ridehub_session_secret_fixed_hmac_seed_2026"
 _rate_buckets = defaultdict(deque)
+IS_SECURE_COOKIE = FRONTEND_URL.startswith("https")
 
 
 def _client_ip(request: Request) -> str:
@@ -48,21 +49,22 @@ def _check_rate_limit(request: Request, key: str, limit: int, window_seconds: in
             del _rate_buckets[k]
 
 
-def _supabase_request(method: str, path: str, params: dict | None = None, body: dict | None = None):
+async def _supabase_request(method: str, path: str, params: dict | None = None, body: dict | None = None):
     url = rest(path)
-    if params:
-        url = f"{url}?{urlencode(params)}"
-
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = UrlRequest(url, data=data, headers=supabase_headers(), method=method)
-    try:
-        with urlopen(req, timeout=10) as response:
-            raw = response.read().decode("utf-8")
-            return response.status, json.loads(raw) if raw else None
-    except HTTPError as exc:
-        return exc.code, None
-    except URLError:
-        raise HTTPException(status_code=503, detail="Database connection unavailable")
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        try:
+            res = await client.request(
+                method=method,
+                url=url,
+                params=params,
+                json=body,
+                headers=supabase_headers(),
+            )
+            raw = res.text
+            data = res.json() if raw and res.status_code in (200, 201) else None
+            return res.status_code, data
+        except httpx.RequestError:
+            raise HTTPException(status_code=503, detail="Database connection unavailable")
 
 
 def _hash_password(password: str) -> str:
@@ -153,7 +155,7 @@ class AuthRequest(BaseModel):
 @router.post("/signup")
 async def signup(request: Request, response: Response, body: AuthRequest):
     _check_rate_limit(request, "signup", limit=5, window_seconds=60)
-    status, rows = _supabase_request(
+    status, rows = await _supabase_request(
         "GET",
         "users",
         params={"username": f"eq.{body.username}", "select": "id"},
@@ -163,7 +165,7 @@ async def signup(request: Request, response: Response, body: AuthRequest):
     if rows:
         raise HTTPException(status_code=409, detail="Username already taken")
 
-    status, created = _supabase_request(
+    status, created = await _supabase_request(
         "POST",
         "users",
         body={"username": body.username, "password_hash": _hash_password(body.password)},
@@ -178,7 +180,7 @@ async def signup(request: Request, response: Response, body: AuthRequest):
         value=token,
         max_age=30 * 86400,
         httponly=True,
-        secure=True,
+        secure=IS_SECURE_COOKIE,
         samesite="lax",
         path="/",
     )
@@ -188,7 +190,7 @@ async def signup(request: Request, response: Response, body: AuthRequest):
 @router.post("/login")
 async def login(request: Request, response: Response, body: AuthRequest):
     _check_rate_limit(request, "login", limit=5, window_seconds=60)
-    status, rows = _supabase_request(
+    status, rows = await _supabase_request(
         "GET",
         "users",
         params={"username": f"eq.{body.username}", "select": "id,username,password_hash"},
@@ -204,7 +206,7 @@ async def login(request: Request, response: Response, body: AuthRequest):
         value=token,
         max_age=30 * 86400,
         httponly=True,
-        secure=True,
+        secure=IS_SECURE_COOKIE,
         samesite="lax",
         path="/",
     )
@@ -272,7 +274,7 @@ async def google_callback(code: str = None, error: str = None, state: str = None
 
             username = email.split("@")[0][:50]
 
-            status, rows = _supabase_request(
+            status, rows = await _supabase_request(
                 "GET",
                 "users",
                 params={"username": f"eq.{username}", "select": "id,username"},
@@ -283,7 +285,7 @@ async def google_callback(code: str = None, error: str = None, state: str = None
             if rows:
                 user = rows[0]
             else:
-                status, created = _supabase_request(
+                status, created = await _supabase_request(
                     "POST",
                     "users",
                     body={"username": username, "password_hash": _hash_password(os.urandom(16).hex())},
@@ -301,10 +303,24 @@ async def google_callback(code: str = None, error: str = None, state: str = None
                 value=token,
                 max_age=30 * 86400,
                 httponly=True,
-                secure=True,
+                secure=IS_SECURE_COOKIE,
                 samesite="lax",
                 path="/",
             )
             return redirect_resp
     except Exception:
         return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+
+
+@router.get("/me")
+async def get_current_user(request: Request, authorization: str | None = None):
+    token = None
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.split("Bearer ", 1)[1].strip()
+    elif "session_token" in request.cookies:
+        token = request.cookies.get("session_token")
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    user_id = verify_token(token)
+    return {"id": user_id, "authenticated": True}
+

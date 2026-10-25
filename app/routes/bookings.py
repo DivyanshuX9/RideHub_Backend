@@ -9,14 +9,22 @@ from app.routes.auth import verify_token
 router = APIRouter(prefix="/bookings", tags=["bookings"])
 
 
-def _resolve_user(x_user_id: Optional[str], authorization: Optional[str]) -> str:
+def _resolve_user(
+    x_user_id: Optional[str],
+    authorization: Optional[str],
+    cookie_token: Optional[str] = None
+) -> str:
     """Extract and cryptographically authenticate the caller's user ID."""
-    # 1. Check Bearer token in Authorization header
+    token = None
     if authorization and authorization.startswith("Bearer "):
         token = authorization.split("Bearer ", 1)[1].strip()
+    elif cookie_token and cookie_token.strip():
+        token = cookie_token.strip()
+
+    if token:
         try:
             authenticated_user_id = verify_token(token)
-            if x_user_id and x_user_id.strip() != authenticated_user_id:
+            if x_user_id and x_user_id.strip() and x_user_id.strip() != authenticated_user_id:
                 raise HTTPException(status_code=403, detail="X-User-Id does not match authenticated token")
             return authenticated_user_id
         except HTTPException:
@@ -28,15 +36,11 @@ def _resolve_user(x_user_id: Optional[str], authorization: Optional[str]) -> str
     if x_user_id and x_user_id.strip() == "guest":
         return "guest"
 
-    # 3. Reject unauthenticated access
-    if not authorization and not x_user_id:
-        raise HTTPException(status_code=401, detail="Missing authentication")
-
-    # Fallback to verify user_id if token provided elsewhere
-    if not x_user_id or not x_user_id.strip():
-        raise HTTPException(status_code=401, detail="Missing X-User-Id header or Authorization token")
-
-    return x_user_id.strip()
+    # 3. Reject unauthenticated access — NEVER trust unverified X-User-Id
+    raise HTTPException(
+        status_code=401,
+        detail="Authentication required: valid session token or cookie must be provided"
+    )
 
 
 @router.post("/", response_model=Booking)
@@ -46,7 +50,7 @@ async def create_booking(
     x_user_id: Optional[str] = Header(default=None),
     authorization: Optional[str] = Header(default=None),
 ):
-    caller_id = _resolve_user(x_user_id, authorization)
+    caller_id = _resolve_user(x_user_id, authorization, request.cookies.get("session_token"))
     # Enforce that the booking's user_id matches the authenticated caller
     if booking.user_id != caller_id:
         raise HTTPException(status_code=403, detail="Cannot create booking for another user")
@@ -71,7 +75,7 @@ async def get_bookings(
     x_user_id: Optional[str] = Header(default=None),
     authorization: Optional[str] = Header(default=None),
 ):
-    caller_id = _resolve_user(x_user_id, authorization)
+    caller_id = _resolve_user(x_user_id, authorization, request.cookies.get("session_token"))
     # Users can only fetch their own bookings
     if user_id != caller_id:
         raise HTTPException(status_code=403, detail="Cannot access another user's bookings")
