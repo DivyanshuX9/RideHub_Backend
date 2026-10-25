@@ -9,7 +9,7 @@ from collections import defaultdict, deque
 from urllib.parse import urlencode
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as UrlRequest, urlopen
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from app.database import supabase_headers, rest
@@ -40,6 +40,12 @@ def _check_rate_limit(request: Request, key: str, limit: int, window_seconds: in
     if len(bucket) >= limit:
         raise HTTPException(status_code=429, detail="Too many attempts. Please try again later.")
     bucket.append(now)
+
+    # Periodic cleanup to prevent unbounded memory growth
+    if len(_rate_buckets) > 5000:
+        dead_keys = [k for k, q in _rate_buckets.items() if not q or now - q[-1] > window_seconds]
+        for k in dead_keys[:1000]:
+            del _rate_buckets[k]
 
 
 def _supabase_request(method: str, path: str, params: dict | None = None, body: dict | None = None):
@@ -74,22 +80,69 @@ def _verify_password(password: str, stored: str) -> bool:
         return False
 
 
-def _make_token(user_id: str) -> str:
-    """Create an HMAC-signed session token: <user_id>.<signature>"""
-    sig = hmac.new(SESSION_SECRET.encode(), user_id.encode(), hashlib.sha256).hexdigest()
-    return f"{user_id}.{sig}"
+def _make_oauth_state() -> str:
+    """Generate a signed CSRF state with timestamp."""
+    ts = str(int(time.time()))
+    nonce = secrets.token_hex(8)
+    sig = hmac.new(SESSION_SECRET.encode(), f"{ts}:{nonce}".encode(), hashlib.sha256).hexdigest()[:16]
+    return f"{ts}.{nonce}.{sig}"
+
+
+def _verify_oauth_state(state: str | None) -> bool:
+    """Verify that the OAuth state is authentic and not expired (15 minute validity)."""
+    if not state:
+        return False
+    parts = state.split(".")
+    if len(parts) != 3:
+        return False
+    ts, nonce, sig = parts
+    try:
+        created_at = int(ts)
+        if time.time() - created_at > 900 or created_at > time.time() + 60:
+            return False
+    except ValueError:
+        return False
+    expected = hmac.new(SESSION_SECRET.encode(), f"{ts}:{nonce}".encode(), hashlib.sha256).hexdigest()[:16]
+    return hmac.compare_digest(expected, sig)
+
+
+def _make_token(user_id: str, max_age: int = 30 * 86400) -> str:
+    """Create an HMAC-signed session token with expiration: <user_id>.<expiry>.<signature>"""
+    exp = int(time.time()) + max_age
+    payload = f"{user_id}:{exp}"
+    sig = hmac.new(SESSION_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{user_id}.{exp}.{sig}"
 
 
 def verify_token(token: str) -> str:
-    """Verify token and return user_id, or raise 401."""
-    try:
-        user_id, sig = token.rsplit(".", 1)
-    except ValueError:
-        raise HTTPException(status_code=401, detail="Invalid session token")
-    expected = hmac.new(SESSION_SECRET.encode(), user_id.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig):
-        raise HTTPException(status_code=401, detail="Invalid session token")
-    return user_id
+    """Verify HMAC token and expiration, returning user_id or raising 401."""
+    if not token or not token.strip():
+        raise HTTPException(status_code=401, detail="Missing session token")
+    parts = token.strip().split(".")
+    
+    # New format: <user_id>.<exp>.<sig>
+    if len(parts) == 3:
+        user_id, exp_str, sig = parts
+        try:
+            exp = int(exp_str)
+            if time.time() > exp:
+                raise HTTPException(status_code=401, detail="Session expired")
+        except ValueError:
+            raise HTTPException(status_code=401, detail="Invalid session token")
+        expected = hmac.new(SESSION_SECRET.encode(), f"{user_id}:{exp_str}".encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, sig):
+            raise HTTPException(status_code=401, detail="Invalid session token")
+        return user_id
+
+    # Legacy format fallback: <user_id>.<sig>
+    if len(parts) == 2:
+        user_id, sig = parts
+        expected = hmac.new(SESSION_SECRET.encode(), user_id.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, sig):
+            raise HTTPException(status_code=401, detail="Invalid session token")
+        return user_id
+
+    raise HTTPException(status_code=401, detail="Invalid session token format")
 
 
 class AuthRequest(BaseModel):
@@ -98,7 +151,7 @@ class AuthRequest(BaseModel):
 
 
 @router.post("/signup")
-async def signup(request: Request, body: AuthRequest):
+async def signup(request: Request, response: Response, body: AuthRequest):
     _check_rate_limit(request, "signup", limit=5, window_seconds=60)
     status, rows = _supabase_request(
         "GET",
@@ -119,11 +172,21 @@ async def signup(request: Request, body: AuthRequest):
         raise HTTPException(status_code=500, detail="Failed to create user")
     user = created[0]
     uid = str(user["id"])
-    return {"id": uid, "username": user["username"], "session_token": _make_token(uid)}
+    token = _make_token(uid)
+    response.set_cookie(
+        key="session_token",
+        value=token,
+        max_age=30 * 86400,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+    return {"id": uid, "username": user["username"], "session_token": token}
 
 
 @router.post("/login")
-async def login(request: Request, body: AuthRequest):
+async def login(request: Request, response: Response, body: AuthRequest):
     _check_rate_limit(request, "login", limit=5, window_seconds=60)
     status, rows = _supabase_request(
         "GET",
@@ -135,7 +198,17 @@ async def login(request: Request, body: AuthRequest):
     if not rows or not _verify_password(body.password, rows[0]["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid username or password")
     uid = str(rows[0]["id"])
-    return {"id": uid, "username": rows[0]["username"], "session_token": _make_token(uid)}
+    token = _make_token(uid)
+    response.set_cookie(
+        key="session_token",
+        value=token,
+        max_age=30 * 86400,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+    return {"id": uid, "username": rows[0]["username"], "session_token": token}
 
 
 @router.get("/google")
@@ -144,7 +217,7 @@ async def google_login(request: Request):
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         raise HTTPException(status_code=501, detail="Google OAuth not configured")
 
-    state = secrets.token_urlsafe(16)
+    state = _make_oauth_state()
     params = urlencode({
         "client_id": GOOGLE_CLIENT_ID,
         "redirect_uri": f"{BACKEND_URL}/auth/google/callback",
@@ -163,6 +236,10 @@ async def google_callback(code: str = None, error: str = None, state: str = None
 
     if not code:
         return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+
+    # Cryptographically verify the OAuth state parameter against CSRF
+    if not _verify_oauth_state(state):
+        return RedirectResponse(f"{FRONTEND_URL}/login?error=invalid_state")
 
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
@@ -215,8 +292,19 @@ async def google_callback(code: str = None, error: str = None, state: str = None
                     return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
                 user = created[0]
 
-            return RedirectResponse(
-                f"{FRONTEND_URL}/login?google_id={user['id']}&google_username={user['username']}&session_token={_make_token(str(user['id']))}"
+            token = _make_token(str(user["id"]))
+            redirect_resp = RedirectResponse(
+                f"{FRONTEND_URL}/login?google_id={user['id']}&google_username={user['username']}&session_token={token}"
             )
+            redirect_resp.set_cookie(
+                key="session_token",
+                value=token,
+                max_age=30 * 86400,
+                httponly=True,
+                secure=True,
+                samesite="lax",
+                path="/",
+            )
+            return redirect_resp
     except Exception:
         return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")

@@ -1,6 +1,6 @@
 import math
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, BackgroundTasks
 from app.models.schemas import SearchRequest, RideOption
 from app.database import supabase_headers, rest
 
@@ -25,8 +25,20 @@ def _haversine(lat1, lon1, lat2, lon2) -> float:
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+async def _log_search(from_loc: str, to_loc: str):
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            await client.post(
+                rest("searches"),
+                headers=supabase_headers(),
+                json={"from_location": from_loc, "to_location": to_loc},
+            )
+    except Exception:
+        pass
+
+
 @router.post("/search", response_model=list[RideOption])
-def search_rides(request: Request, payload: SearchRequest):
+async def search_rides(request: Request, payload: SearchRequest, background_tasks: BackgroundTasks):
     if not payload.from_location or not payload.to_location:
         raise HTTPException(status_code=400, detail="Both locations required")
 
@@ -45,12 +57,7 @@ def search_rides(request: Request, payload: SearchRequest):
             eco_friendly=ride["eco"], is_public=ride["public"],
         ))
 
-    # Log search (best effort)
-    try:
-        with httpx.Client() as client:
-            client.post(rest("searches"), headers=supabase_headers(),
-                        json={"from_location": payload.from_location, "to_location": payload.to_location})
-    except Exception:
-        pass
+    # Asynchronously log search in background without blocking caller
+    background_tasks.add_task(_log_search, payload.from_location, payload.to_location)
 
     return results
