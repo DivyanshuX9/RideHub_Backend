@@ -16,6 +16,7 @@ class RouteResponse(BaseModel):
     duration_min: int
     polyline: list[list[float]]
     is_interstate: bool
+    provider: Optional[str] = None
 
 
 class SearchRequest(BaseModel):
