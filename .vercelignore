@@ -1,4 +1,2 @@
-pyproject.toml
-uv.lock
 test_*.py
 backend_test.log
