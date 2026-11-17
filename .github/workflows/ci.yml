@@ -1,0 +1,42 @@
+name: RideHub Backend CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+    branches:
+      - master
+      - main
+
+jobs:
+  test:
+    name: Security, IDOR, Failover & Concurrency Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Auth Security, IDOR & Concurrency Tests
+        run: python test_concurrency_benchmark.py
+        env:
+          DISABLE_SEARCH_LOGGING: '1'
+          SESSION_SECRET: 'test_session_secret_hmac_32_bytes_seed'
+          SUPABASE_URL: 'https://test.supabase.co'
+          SUPABASE_SERVICE_KEY: 'test_service_key'
+
+      - name: Run Routing Engine Failover & Circuit Breaker Tests
+        run: python test_routing_failover.py
