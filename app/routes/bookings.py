@@ -75,6 +75,8 @@ async def get_bookings(
     x_user_id: Optional[str] = Header(default=None),
     authorization: Optional[str] = Header(default=None),
 ):
+    if user_id == "guest" or (x_user_id and x_user_id.strip() == "guest"):
+        return []
     caller_id = _resolve_user(x_user_id, authorization, request.cookies.get("session_token"))
     # Users can only fetch their own bookings
     if user_id != caller_id:
