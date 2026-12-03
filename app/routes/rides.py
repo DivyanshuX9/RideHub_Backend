@@ -40,12 +40,11 @@ async def _log_search(from_loc: str, to_loc: str):
         pass
 
 
-@router.post("/search", response_model=list[RideOption])
-async def search_rides(request: Request, payload: SearchRequest, background_tasks: BackgroundTasks):
+def compute_ride_options(payload: SearchRequest) -> list[RideOption]:
     if not payload.from_location or not payload.to_location:
         raise HTTPException(status_code=400, detail="Both locations required")
 
-    if payload.from_lat and payload.from_lon and payload.to_lat and payload.to_lon:
+    if payload.from_lat is not None and payload.from_lon is not None and payload.to_lat is not None and payload.to_lon is not None:
         distance = round(_haversine(payload.from_lat, payload.from_lon, payload.to_lat, payload.to_lon), 2)
     else:
         distance = 10.0
@@ -59,6 +58,12 @@ async def search_rides(request: Request, payload: SearchRequest, background_task
             estimated_time=eta, estimated_price=price, distance=distance,
             eco_friendly=ride["eco"], is_public=ride["public"],
         ))
+    return results
+
+
+@router.post("/search", response_model=list[RideOption])
+async def search_rides(request: Request, payload: SearchRequest, background_tasks: BackgroundTasks):
+    results = compute_ride_options(payload)
 
     # Asynchronously log search in background without blocking caller
     background_tasks.add_task(_log_search, payload.from_location, payload.to_location)

@@ -40,3 +40,11 @@ jobs:
 
       - name: Run Routing Engine Failover & Circuit Breaker Tests
         run: python test_routing_failover.py
+
+      - name: Run GraphQL Schema & Auth Tests
+        run: python test_graphql.py
+        env:
+          DISABLE_SEARCH_LOGGING: '1'
+          SESSION_SECRET: 'test_session_secret_hmac_32_bytes_seed'
+          SUPABASE_URL: 'https://test.supabase.co'
+          SUPABASE_SERVICE_KEY: 'test_service_key'

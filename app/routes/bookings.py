@@ -43,15 +43,8 @@ def _resolve_user(
     )
 
 
-@router.post("/", response_model=Booking)
-async def create_booking(
-    request: Request,
-    booking: Booking,
-    x_user_id: Optional[str] = Header(default=None),
-    authorization: Optional[str] = Header(default=None),
-):
-    caller_id = _resolve_user(x_user_id, authorization, request.cookies.get("session_token"))
-    # Enforce that the booking's user_id matches the authenticated caller
+async def persist_booking(caller_id: str, booking: Booking) -> Booking:
+    """Enforce ownership and persist a new booking to Supabase."""
     if booking.user_id != caller_id:
         raise HTTPException(status_code=403, detail="Cannot create booking for another user")
     booking.id = str(uuid.uuid4())
@@ -65,7 +58,36 @@ async def create_booking(
         if r.status_code not in (200, 201):
             raise HTTPException(status_code=500, detail="Failed to create booking")
         data = r.json()
-        return data[0] if isinstance(data, list) and data else booking
+        if isinstance(data, list) and data:
+            return Booking(**data[0])
+        return booking
+
+
+async def fetch_user_bookings(caller_id: str, user_id: str) -> list[Booking]:
+    """Enforce ownership and fetch bookings for a user from Supabase."""
+    if user_id != caller_id:
+        raise HTTPException(status_code=403, detail="Cannot access another user's bookings")
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.get(
+            rest("bookings"),
+            headers=supabase_headers(),
+            params={"user_id": f"eq.{user_id}", "order": "id.desc"},
+        )
+        if r.status_code != 200:
+            raise HTTPException(status_code=500, detail="Failed to fetch bookings")
+        return [Booking(**row) for row in r.json()]
+
+
+@router.post("/", response_model=Booking)
+async def create_booking(
+    request: Request,
+    booking: Booking,
+    x_user_id: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    caller_id = _resolve_user(x_user_id, authorization, request.cookies.get("session_token"))
+    return await persist_booking(caller_id, booking)
 
 
 @router.get("/{user_id}", response_model=list[Booking])
@@ -78,16 +100,4 @@ async def get_bookings(
     if user_id == "guest" or (x_user_id and x_user_id.strip() == "guest"):
         return []
     caller_id = _resolve_user(x_user_id, authorization, request.cookies.get("session_token"))
-    # Users can only fetch their own bookings
-    if user_id != caller_id:
-        raise HTTPException(status_code=403, detail="Cannot access another user's bookings")
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        r = await client.get(
-            rest("bookings"),
-            headers=supabase_headers(),
-            params={"user_id": f"eq.{user_id}", "order": "id.desc"},
-        )
-        if r.status_code != 200:
-            raise HTTPException(status_code=500, detail="Failed to fetch bookings")
-        return r.json()
+    return await fetch_user_bookings(caller_id, user_id)

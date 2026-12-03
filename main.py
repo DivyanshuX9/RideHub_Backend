@@ -6,7 +6,9 @@ load_dotenv()
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from strawberry.fastapi import GraphQLRouter
 from app.routes import rides, bookings, route, auth
+from app.graphql_schema import schema, get_graphql_context
 
 # Fail fast if critical env vars are missing
 _required = ["SUPABASE_URL", "SUPABASE_SERVICE_KEY"]
@@ -44,6 +46,9 @@ app.include_router(route.router)
 app.include_router(rides.router)
 app.include_router(bookings.router)
 app.include_router(auth.router)
+
+graphql_app = GraphQLRouter(schema, context_getter=get_graphql_context)
+app.include_router(graphql_app, prefix="/graphql")
 
 
 @app.get("/health")
