@@ -1,36 +1,108 @@
 import os
 import math
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+from urllib.parse import urlencode
 import httpx
 from fastapi import APIRouter, HTTPException, Request, BackgroundTasks
-from app.models.schemas import SearchRequest, RideOption
+from app.http_client import managed_http_client
+from app.models.schemas import RideOption, RouteRequest, SearchRequest
 from app.database import supabase_headers, rest
+from app.routes.route import get_route
+from app.transit_data import estimate_transit_option
 
 router = APIRouter(prefix="/rides", tags=["rides"])
 
+_IST = timezone(timedelta(hours=5, minutes=30))
+
 RIDE_CATALOG = [
-    {"id": "1", "service": "Uber",   "type": "UberX",  "base": 30.0, "per_km": 12.0, "speed": 35, "eco": False, "public": False},
-    {"id": "2", "service": "Uber",   "type": "UberXL", "base": 50.0, "per_km": 16.0, "speed": 32, "eco": False, "public": False},
-    {"id": "3", "service": "Ola",    "type": "Mini",   "base": 25.0, "per_km": 10.0, "speed": 35, "eco": False, "public": False},
-    {"id": "4", "service": "Ola",    "type": "Sedan",  "base": 40.0, "per_km": 14.0, "speed": 33, "eco": False, "public": False},
-    {"id": "5", "service": "Rapido", "type": "Bike",   "base": 15.0, "per_km":  7.0, "speed": 40, "eco": True,  "public": False},
-    {"id": "6", "service": "Metro",  "type": "Public", "base":  5.0, "per_km":  2.0, "speed": 45, "eco": True,  "public": True},
-    {"id": "7", "service": "Bus",    "type": "Public", "base":  3.0, "per_km":  1.5, "speed": 25, "eco": True,  "public": True},
+    {"id": "1", "service": "Rapido",      "type": "Bike",        "operator": "Rapido",             "base": 15.0, "per_km":  6.5, "per_min": 1.0, "min_fare":  25.0, "speed": 38, "eco": True,  "public": False},
+    {"id": "2", "service": "Ola",         "type": "Auto",        "operator": "Ola Auto",           "base": 30.0, "per_km": 12.0, "per_min": 1.2, "min_fare":  35.0, "speed": 28, "eco": False, "public": False},
+    {"id": "3", "service": "Namma Yatri", "type": "Auto",        "operator": "Namma Yatri (ONDC)", "base": 28.5, "per_km": 11.4, "per_min": 1.1, "min_fare":  33.0, "speed": 28, "eco": True,  "public": False},
+    {"id": "4", "service": "Ola",         "type": "Mini",        "operator": "Ola Cabs",           "base": 40.0, "per_km": 13.5, "per_min": 1.5, "min_fare":  55.0, "speed": 32, "eco": False, "public": False},
+    {"id": "5", "service": "Uber",        "type": "Uber Go",     "operator": "Uber",               "base": 45.0, "per_km": 14.0, "per_min": 1.6, "min_fare":  60.0, "speed": 32, "eco": False, "public": False},
+    {"id": "6", "service": "Ola",         "type": "Prime Sedan", "operator": "Ola Cabs",           "base": 55.0, "per_km": 16.5, "per_min": 1.8, "min_fare":  75.0, "speed": 31, "eco": False, "public": False},
+    {"id": "7", "service": "Uber",        "type": "UberXL",      "operator": "Uber",               "base": 80.0, "per_km": 21.0, "per_min": 2.2, "min_fare": 110.0, "speed": 29, "eco": False, "public": False},
+    {"id": "8", "service": "Metro",       "type": "Public",      "operator": "Metro",              "base": 10.0, "per_km":  2.0, "per_min": 0.0, "min_fare":  10.0, "speed": 38, "eco": True,  "public": True},
+    {"id": "9", "service": "Bus",         "type": "Public",      "operator": "City Bus",           "base":  5.0, "per_km":  1.2, "per_min": 0.0, "min_fare":   5.0, "speed": 22, "eco": True,  "public": True},
 ]
 
 
-def _haversine(lat1, lon1, lat2, lon2) -> float:
-    R = 6371
+def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    R = 6371.0
     dlat = math.radians(lat2 - lat1)
     dlon = math.radians(lon2 - lon1)
-    a = math.sin(dlat/2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon/2)**2
+    a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _ist_time_factor(now_ist: Optional[datetime] = None) -> tuple[float, str, bool]:
+    dt = now_ist or datetime.now(_IST)
+    mins = dt.hour * 60 + dt.minute
+    # Peak hours: 08:30-11:00 and 17:30-21:00 IST
+    if (8 * 60 + 30 <= mins <= 11 * 60) or (17 * 60 + 30 <= mins <= 21 * 60):
+        return 1.15, "Estimated fare · Peak-hour adjustment included", False
+    # Late night: 23:00-05:00 IST
+    if mins >= 23 * 60 or mins < 5 * 60:
+        return 1.25, "Estimated fare · Night-hour charge included", True
+    return 1.0, "Estimated fare · Off-peak rate", False
+
+
+def _build_redirect(service: str, payload: SearchRequest) -> tuple[str, str]:
+    svc = service.lower()
+    has_from = payload.from_lat is not None and payload.from_lon is not None
+    has_to = payload.to_lat is not None and payload.to_lon is not None
+
+    if svc == "uber":
+        params: dict[str, str] = {
+            "action": "setPickup",
+            "pickup[formatted_address]": payload.from_location,
+            "dropoff[formatted_address]": payload.to_location,
+        }
+        if has_from:
+            params["pickup[latitude]"] = f"{payload.from_lat:.6f}"
+            params["pickup[longitude]"] = f"{payload.from_lon:.6f}"
+        if has_to:
+            params["dropoff[latitude]"] = f"{payload.to_lat:.6f}"
+            params["dropoff[longitude]"] = f"{payload.to_lon:.6f}"
+        return f"https://m.uber.com/ul/?{urlencode(params)}", "Book on Uber"
+
+    if svc == "ola":
+        params = {
+            "pickup_name": payload.from_location,
+            "drop_name": payload.to_location,
+            "utm_source": "ridehub",
+        }
+        if has_from:
+            params["lat"] = f"{payload.from_lat:.6f}"
+            params["lng"] = f"{payload.from_lon:.6f}"
+        if has_to:
+            params["drop_lat"] = f"{payload.to_lat:.6f}"
+            params["drop_lng"] = f"{payload.to_lon:.6f}"
+        return f"https://book.olacabs.com/?{urlencode(params)}", "Book on Ola"
+
+    if svc == "rapido":
+        return "https://www.rapido.bike/", "Book on Rapido"
+
+    if svc == "namma yatri":
+        return "https://nammayatri.in/", "Book on Namma Yatri"
+
+    origin_val = f"{payload.from_lat:.6f},{payload.from_lon:.6f}" if has_from else payload.from_location
+    dest_val = f"{payload.to_lat:.6f},{payload.to_lon:.6f}" if has_to else payload.to_location
+    transit_params = urlencode({
+        "api": "1",
+        "origin": origin_val,
+        "destination": dest_val,
+        "travelmode": "transit",
+    })
+    return f"https://www.google.com/maps/dir/?{transit_params}", "View Transit Route"
 
 
 async def _log_search(from_loc: str, to_loc: str):
     if os.getenv("DISABLE_SEARCH_LOGGING", "").lower() in ("1", "true"):
         return
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
+        async with managed_http_client(timeout=2.0, httpx_module=httpx) as client:
             await client.post(
                 rest("searches"),
                 headers=supabase_headers(),
@@ -40,30 +112,136 @@ async def _log_search(from_loc: str, to_loc: str):
         pass
 
 
-def compute_ride_options(payload: SearchRequest) -> list[RideOption]:
+def compute_ride_options(
+    payload: SearchRequest,
+    distance_km: Optional[float] = None,
+    duration_min: Optional[int] = None,
+    is_interstate: bool = False,
+    now_ist: Optional[datetime] = None,
+) -> list[RideOption]:
     if not payload.from_location or not payload.to_location:
         raise HTTPException(status_code=400, detail="Both locations required")
 
-    if payload.from_lat is not None and payload.from_lon is not None and payload.to_lat is not None and payload.to_lon is not None:
-        distance = round(_haversine(payload.from_lat, payload.from_lon, payload.to_lat, payload.to_lon), 2)
+    if distance_km is not None and distance_km >= 0:
+        distance = round(distance_km, 2)
+    elif (
+        payload.from_lat is not None
+        and payload.from_lon is not None
+        and payload.to_lat is not None
+        and payload.to_lon is not None
+    ):
+        h_dist = _haversine(payload.from_lat, payload.from_lon, payload.to_lat, payload.to_lon)
+        distance = 0.0 if h_dist <= 0 else max(0.5, round(h_dist * 1.25, 2))
     else:
         distance = 10.0
 
-    results = []
+    multiplier, time_note, is_night = _ist_time_factor(now_ist)
+    results: list[RideOption] = []
+
     for ride in RIDE_CATALOG:
-        price = round(ride["base"] + ride["per_km"] * distance, 2)
-        eta = max(1, round((distance / ride["speed"]) * 60))
-        results.append(RideOption(
-            id=ride["id"], service=ride["service"], type=ride["type"],
-            estimated_time=eta, estimated_price=price, distance=distance,
-            eco_friendly=ride["eco"], is_public=ride["public"],
-        ))
+        if is_interstate and ride["public"]:
+            continue
+
+        redirect_url, redirect_label = _build_redirect(ride["service"], payload)
+
+        if ride["public"]:
+            transit = estimate_transit_option(
+                kind=ride["service"],
+                distance_km=distance,
+                from_name=payload.from_location,
+                to_name=payload.to_location,
+                from_lat=payload.from_lat,
+                from_lon=payload.from_lon,
+                to_lat=payload.to_lat,
+                to_lon=payload.to_lon,
+                is_night=is_night,
+            )
+            results.append(
+                RideOption(
+                    id=ride["id"],
+                    service=ride["service"],
+                    type=ride["type"],
+                    estimated_time=transit["eta_min"],
+                    estimated_price=transit["fare"],
+                    distance=distance,
+                    eco_friendly=ride["eco"],
+                    is_public=True,
+                    operator=transit["operator"],
+                    is_estimate=True,
+                    fare_note=transit["fare_note"],
+                    redirect_url=redirect_url,
+                    redirect_label=redirect_label,
+                )
+            )
+            continue
+
+        if duration_min is not None and duration_min >= 0:
+            # Adjust slightly by vehicle class speed vs standard car (32 km/h)
+            eta = max(1, round(duration_min * (32.0 / ride["speed"])))
+        else:
+            eta = max(1, round((distance / ride["speed"]) * 60))
+
+        raw_fare = (ride["base"] + ride["per_km"] * distance + ride["per_min"] * eta) * multiplier
+        min_fare = ride["min_fare"] * multiplier
+        price = round(max(min_fare, raw_fare), 2)
+
+        fare_note = time_note
+        if ride["service"] == "Namma Yatri":
+            fare_note = f"{time_note} · Zero-commission ONDC"
+
+        results.append(
+            RideOption(
+                id=ride["id"],
+                service=ride["service"],
+                type=ride["type"],
+                estimated_time=eta,
+                estimated_price=price,
+                distance=distance,
+                eco_friendly=ride["eco"],
+                is_public=False,
+                operator=ride["operator"],
+                is_estimate=True,
+                fare_note=fare_note,
+                redirect_url=redirect_url,
+                redirect_label=redirect_label,
+            )
+        )
+
     return results
 
 
 @router.post("/search", response_model=list[RideOption])
 async def search_rides(request: Request, payload: SearchRequest, background_tasks: BackgroundTasks):
-    results = compute_ride_options(payload)
+    distance_km: Optional[float] = None
+    duration_min: Optional[int] = None
+    is_interstate = False
+
+    if (
+        payload.from_lat is not None
+        and payload.from_lon is not None
+        and payload.to_lat is not None
+        and payload.to_lon is not None
+    ):
+        route_res = await get_route(
+            RouteRequest(
+                from_lat=payload.from_lat,
+                from_lon=payload.from_lon,
+                to_lat=payload.to_lat,
+                to_lon=payload.to_lon,
+                from_name=payload.from_location,
+                to_name=payload.to_location,
+            )
+        )
+        distance_km = route_res.distance_km
+        duration_min = route_res.duration_min
+        is_interstate = route_res.is_interstate
+
+    results = compute_ride_options(
+        payload,
+        distance_km=distance_km,
+        duration_min=duration_min,
+        is_interstate=is_interstate,
+    )
 
     # Asynchronously log search in background without blocking caller
     background_tasks.add_task(_log_search, payload.from_location, payload.to_location)

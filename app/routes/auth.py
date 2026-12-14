@@ -1,57 +1,144 @@
-import os
-import hmac
+import asyncio
 import hashlib
-import json
+import hmac
+import os
+import re
 import secrets
+import threading
 import time
+import weakref
+from collections import OrderedDict, deque
+from urllib.parse import urlencode, urlparse
 import httpx
-from collections import defaultdict, deque
-from urllib.parse import urlencode
-from urllib.error import HTTPError, URLError
-from urllib.request import Request as UrlRequest, urlopen
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field
-from app.database import supabase_headers, rest
+from pydantic import BaseModel, Field, field_validator
+from app.database import rest, supabase_headers
+from app.http_client import managed_http_client
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
-GOOGLE_CLIENT_ID  = os.getenv("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
-BACKEND_URL  = os.getenv("BACKEND_URL",  "https://backend-six-snowy-71.vercel.app").strip().rstrip("/")
+BACKEND_URL = os.getenv("BACKEND_URL", "https://backend-six-snowy-71.vercel.app").strip().rstrip("/")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://ride-hub-rho.vercel.app").strip().rstrip("/")
-SESSION_SECRET = os.getenv("SESSION_SECRET") or "ridehub_session_secret_fixed_hmac_seed_2026"
-_rate_buckets = defaultdict(deque)
-IS_SECURE_COOKIE = FRONTEND_URL.startswith("https")
+
+_EPHEMERAL_SECRET = secrets.token_hex(32)
+
+
+def get_session_secret() -> str:
+    return (os.getenv("SESSION_SECRET") or "").strip() or _EPHEMERAL_SECRET
+
+
+SESSION_SECRET = get_session_secret()
+
+
+def _extract_origin(url: str) -> tuple[str, str]:
+    parsed = urlparse(url)
+    return parsed.scheme.lower(), parsed.netloc.lower()
+
+
+IS_SECURE_COOKIE = BACKEND_URL.startswith("https")
+_COOKIE_SAMESITE = (
+    "none"
+    if (
+        BACKEND_URL.startswith("https")
+        and FRONTEND_URL.startswith("https")
+        and _extract_origin(BACKEND_URL) != _extract_origin(FRONTEND_URL)
+    )
+    else "lax"
+)
+
+_MAX_RATE_BUCKETS = 5000
+_rate_buckets: OrderedDict[str, deque[float]] = OrderedDict()
+_rate_data_lock = threading.Lock()
+_rate_loop_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+_MAX_CONSUMED_NONCES = 5000
+_consumed_oauth_nonces: OrderedDict[str, float] = OrderedDict()
+_nonce_data_lock = threading.Lock()
+_nonce_loop_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_loop_lock(
+    mapping: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock],
+    guard: threading.Lock,
+) -> asyncio.Lock | None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    with guard:
+        lock = mapping.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            mapping[loop] = lock
+        return lock
 
 
 def _client_ip(request: Request) -> str:
-    forwarded_for = request.headers.get("x-forwarded-for", "")
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    if real_ip:
+        return real_ip
+    forwarded_for = (request.headers.get("x-forwarded-for") or "").strip()
     if forwarded_for:
-        return forwarded_for.split(",", 1)[0].strip()
+        parts = [p.strip() for p in forwarded_for.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
     return request.client.host if request.client else "unknown"
 
 
-def _check_rate_limit(request: Request, key: str, limit: int, window_seconds: int) -> None:
-    now = time.monotonic()
-    bucket_key = f"{key}:{_client_ip(request)}"
-    bucket = _rate_buckets[bucket_key]
+def _consume_rate_bucket(bucket_key: str, limit: int, window_seconds: int, now: float) -> None:
+    bucket = _rate_buckets.get(bucket_key)
+    if bucket is None:
+        bucket = deque()
+        _rate_buckets[bucket_key] = bucket
+    else:
+        _rate_buckets.move_to_end(bucket_key)
+
     while bucket and now - bucket[0] > window_seconds:
         bucket.popleft()
     if len(bucket) >= limit:
         raise HTTPException(status_code=429, detail="Too many attempts. Please try again later.")
     bucket.append(now)
 
-    # Periodic cleanup to prevent unbounded memory growth
-    if len(_rate_buckets) > 5000:
-        dead_keys = [k for k, q in _rate_buckets.items() if not q or now - q[-1] > window_seconds]
-        for k in dead_keys[:1000]:
-            del _rate_buckets[k]
+    while len(_rate_buckets) > _MAX_RATE_BUCKETS:
+        _rate_buckets.popitem(last=False)
+
+
+async def _check_rate_limit(
+    request: Request,
+    key: str,
+    limit: int,
+    window_seconds: int,
+    username: str | None = None,
+) -> None:
+    ip = _client_ip(request)
+    keys = [f"{key}:ip:{ip}"]
+    if username is not None and username.strip():
+        keys.append(f"{key}:user:{username.strip().lower()}")
+
+    async_lock = _get_loop_lock(_rate_loop_locks, _rate_data_lock)
+    if async_lock is not None:
+        async with async_lock:
+            now = time.monotonic()
+            with _rate_data_lock:
+                for b_key in keys:
+                    _consume_rate_bucket(b_key, limit, window_seconds, now)
+    else:
+        now = time.monotonic()
+        with _rate_data_lock:
+            for b_key in keys:
+                _consume_rate_bucket(b_key, limit, window_seconds, now)
 
 
 async def _supabase_request(method: str, path: str, params: dict | None = None, body: dict | None = None):
     url = rest(path)
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with managed_http_client(timeout=10.0, httpx_module=httpx) as client:
         try:
             res = await client.request(
                 method=method,
@@ -84,9 +171,10 @@ def _verify_password(password: str, stored: str) -> bool:
 
 def _make_oauth_state() -> str:
     """Generate a signed CSRF state with timestamp."""
+    secret = get_session_secret()
     ts = str(int(time.time()))
     nonce = secrets.token_hex(8)
-    sig = hmac.new(SESSION_SECRET.encode(), f"{ts}:{nonce}".encode(), hashlib.sha256).hexdigest()[:16]
+    sig = hmac.new(secret.encode(), f"{ts}:{nonce}".encode(), hashlib.sha256).hexdigest()[:16]
     return f"{ts}.{nonce}.{sig}"
 
 
@@ -104,15 +192,73 @@ def _verify_oauth_state(state: str | None) -> bool:
             return False
     except ValueError:
         return False
-    expected = hmac.new(SESSION_SECRET.encode(), f"{ts}:{nonce}".encode(), hashlib.sha256).hexdigest()[:16]
+    secret = get_session_secret()
+    expected = hmac.new(secret.encode(), f"{ts}:{nonce}".encode(), hashlib.sha256).hexdigest()[:16]
     return hmac.compare_digest(expected, sig)
+
+
+def _make_oauth_code(user_id: str, max_age: int = 60) -> str:
+    """Create a short-lived single-use HMAC-signed OAuth exchange code: <user_id>.<exp>.<nonce>.<sig>."""
+    secret = get_session_secret()
+    exp = int(time.time()) + max_age
+    nonce = secrets.token_hex(12)
+    payload = f"oauth:{user_id}:{exp}:{nonce}"
+    sig = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{user_id}.{exp}.{nonce}.{sig}"
+
+
+def _verify_oauth_code(code: str) -> tuple[str, float, str]:
+    if not code or not code.strip():
+        raise HTTPException(status_code=401, detail="Missing OAuth code")
+    parts = code.strip().split(".")
+    if len(parts) != 4:
+        raise HTTPException(status_code=401, detail="Invalid OAuth code format")
+    user_id, exp_str, nonce, sig = parts
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid OAuth code")
+    if time.time() > exp:
+        raise HTTPException(status_code=401, detail="OAuth code expired")
+    secret = get_session_secret()
+    expected = hmac.new(
+        secret.encode(),
+        f"oauth:{user_id}:{exp_str}:{nonce}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        raise HTTPException(status_code=401, detail="Invalid OAuth code signature")
+    return user_id, float(exp), nonce
+
+
+async def _consume_oauth_nonce(nonce: str, exp: float) -> None:
+    def _check_and_mark() -> None:
+        now = time.time()
+        expired = [k for k, v in _consumed_oauth_nonces.items() if now > v]
+        for k in expired:
+            del _consumed_oauth_nonces[k]
+        if nonce in _consumed_oauth_nonces:
+            raise HTTPException(status_code=401, detail="OAuth code already used")
+        _consumed_oauth_nonces[nonce] = exp
+        while len(_consumed_oauth_nonces) > _MAX_CONSUMED_NONCES:
+            _consumed_oauth_nonces.popitem(last=False)
+
+    async_lock = _get_loop_lock(_nonce_loop_locks, _nonce_data_lock)
+    if async_lock is not None:
+        async with async_lock:
+            with _nonce_data_lock:
+                _check_and_mark()
+    else:
+        with _nonce_data_lock:
+            _check_and_mark()
 
 
 def _make_token(user_id: str, max_age: int = 30 * 86400) -> str:
     """Create an HMAC-signed session token with expiration: <user_id>.<expiry>.<signature>"""
+    secret = get_session_secret()
     exp = int(time.time()) + max_age
     payload = f"{user_id}:{exp}"
-    sig = hmac.new(SESSION_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    sig = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{user_id}.{exp}.{sig}"
 
 
@@ -121,30 +267,55 @@ def verify_token(token: str) -> str:
     if not token or not token.strip():
         raise HTTPException(status_code=401, detail="Missing session token")
     parts = token.strip().split(".")
-    
-    # New format: <user_id>.<exp>.<sig>
-    if len(parts) == 3:
-        user_id, exp_str, sig = parts
-        try:
-            exp = int(exp_str)
-            if time.time() > exp:
-                raise HTTPException(status_code=401, detail="Session expired")
-        except ValueError:
-            raise HTTPException(status_code=401, detail="Invalid session token")
-        expected = hmac.new(SESSION_SECRET.encode(), f"{user_id}:{exp_str}".encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, sig):
-            raise HTTPException(status_code=401, detail="Invalid session token")
-        return user_id
 
-    # Legacy format fallback: <user_id>.<sig>
-    if len(parts) == 2:
-        user_id, sig = parts
-        expected = hmac.new(SESSION_SECRET.encode(), user_id.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, sig):
-            raise HTTPException(status_code=401, detail="Invalid session token")
-        return user_id
+    if len(parts) != 3:
+        raise HTTPException(status_code=401, detail="Invalid session token format")
 
-    raise HTTPException(status_code=401, detail="Invalid session token format")
+    user_id, exp_str, sig = parts
+    try:
+        exp = int(exp_str)
+        if time.time() > exp:
+            raise HTTPException(status_code=401, detail="Session expired")
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid session token")
+
+    secret = get_session_secret()
+    expected = hmac.new(secret.encode(), f"{user_id}:{exp_str}".encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        raise HTTPException(status_code=401, detail="Invalid session token")
+    return user_id
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key="session_token",
+        value=token,
+        max_age=30 * 86400,
+        httponly=True,
+        secure=IS_SECURE_COOKIE,
+        samesite=_COOKIE_SAMESITE,
+        path="/",
+    )
+
+
+def _google_username_for_email(email: str) -> str:
+    norm = email.strip().lower()
+    digest = hashlib.sha256(norm.encode()).hexdigest()[:12]
+    local = norm.split("@", 1)[0]
+    sanitized = re.sub(r"[^a-zA-Z0-9_.-]", "_", local).strip("_.-") or "user"
+    return f"g_{digest}_{sanitized}"[:50]
+
+
+class SignupRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=50, pattern=r"^[a-zA-Z0-9_.-]{3,50}$")
+    password: str = Field(..., min_length=8, max_length=128)
+
+    @field_validator("username")
+    @classmethod
+    def reject_reserved_prefix(cls, v: str) -> str:
+        if v.lower().startswith("g_"):
+            raise ValueError("Username cannot start with reserved prefix 'g_'")
+        return v
 
 
 class AuthRequest(BaseModel):
@@ -152,9 +323,13 @@ class AuthRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
 
 
+class ExchangeRequest(BaseModel):
+    code: str = Field(..., min_length=1, max_length=512)
+
+
 @router.post("/signup")
-async def signup(request: Request, response: Response, body: AuthRequest):
-    _check_rate_limit(request, "signup", limit=5, window_seconds=60)
+async def signup(request: Request, response: Response, body: SignupRequest):
+    await _check_rate_limit(request, "signup", limit=5, window_seconds=60, username=body.username)
     status, rows = await _supabase_request(
         "GET",
         "users",
@@ -175,21 +350,13 @@ async def signup(request: Request, response: Response, body: AuthRequest):
     user = created[0]
     uid = str(user["id"])
     token = _make_token(uid)
-    response.set_cookie(
-        key="session_token",
-        value=token,
-        max_age=30 * 86400,
-        httponly=True,
-        secure=IS_SECURE_COOKIE,
-        samesite="lax",
-        path="/",
-    )
+    _set_session_cookie(response, token)
     return {"id": uid, "username": user["username"], "session_token": token}
 
 
 @router.post("/login")
 async def login(request: Request, response: Response, body: AuthRequest):
-    _check_rate_limit(request, "login", limit=5, window_seconds=60)
+    await _check_rate_limit(request, "login", limit=5, window_seconds=60, username=body.username)
     status, rows = await _supabase_request(
         "GET",
         "users",
@@ -201,21 +368,13 @@ async def login(request: Request, response: Response, body: AuthRequest):
         raise HTTPException(status_code=401, detail="Invalid username or password")
     uid = str(rows[0]["id"])
     token = _make_token(uid)
-    response.set_cookie(
-        key="session_token",
-        value=token,
-        max_age=30 * 86400,
-        httponly=True,
-        secure=IS_SECURE_COOKIE,
-        samesite="lax",
-        path="/",
-    )
+    _set_session_cookie(response, token)
     return {"id": uid, "username": rows[0]["username"], "session_token": token}
 
 
 @router.get("/google")
 async def google_login(request: Request):
-    _check_rate_limit(request, "google", limit=20, window_seconds=60)
+    await _check_rate_limit(request, "google", limit=20, window_seconds=60)
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         raise HTTPException(status_code=501, detail="Google OAuth not configured")
 
@@ -239,7 +398,6 @@ async def google_callback(code: str = None, error: str = None, state: str = None
     if not code:
         return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
-    # Cryptographically verify the OAuth state parameter against CSRF
     if not _verify_oauth_state(state):
         return RedirectResponse(f"{FRONTEND_URL}/login?error=invalid_state")
 
@@ -247,14 +405,17 @@ async def google_callback(code: str = None, error: str = None, state: str = None
         return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            token_res = await client.post("https://oauth2.googleapis.com/token", data={
-                "code": code,
-                "client_id": GOOGLE_CLIENT_ID,
-                "client_secret": GOOGLE_CLIENT_SECRET,
-                "redirect_uri": f"{BACKEND_URL}/auth/google/callback",
-                "grant_type": "authorization_code",
-            })
+        async with managed_http_client(timeout=10.0, httpx_module=httpx) as client:
+            token_res = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "code": code,
+                    "client_id": GOOGLE_CLIENT_ID,
+                    "client_secret": GOOGLE_CLIENT_SECRET,
+                    "redirect_uri": f"{BACKEND_URL}/auth/google/callback",
+                    "grant_type": "authorization_code",
+                },
+            )
             if not token_res.is_success:
                 return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
@@ -262,17 +423,19 @@ async def google_callback(code: str = None, error: str = None, state: str = None
             if not access_token:
                 return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
-            user_res = await client.get("https://www.googleapis.com/oauth2/v2/userinfo",
-                                        headers={"Authorization": f"Bearer {access_token}"})
+            user_res = await client.get(
+                "https://www.googleapis.com/oauth2/v2/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
             if not user_res.is_success:
                 return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
             guser = user_res.json()
             email = guser.get("email", "")
-            if not email:
+            if not email or guser.get("verified_email") is not True:
                 return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
-            username = email.split("@")[0][:50]
+            username = _google_username_for_email(email)
 
             status, rows = await _supabase_request(
                 "GET",
@@ -288,32 +451,53 @@ async def google_callback(code: str = None, error: str = None, state: str = None
                 status, created = await _supabase_request(
                     "POST",
                     "users",
-                    body={"username": username, "password_hash": _hash_password(os.urandom(16).hex())},
+                    body={"username": username, "password_hash": _hash_password(secrets.token_hex(24))},
                 )
                 if status not in (200, 201) or not created:
                     return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
                 user = created[0]
 
-            token = _make_token(str(user["id"]))
-            redirect_resp = RedirectResponse(
-                f"{FRONTEND_URL}/login?google_id={user['id']}&google_username={user['username']}&session_token={token}"
-            )
-            redirect_resp.set_cookie(
-                key="session_token",
-                value=token,
-                max_age=30 * 86400,
-                httponly=True,
-                secure=IS_SECURE_COOKIE,
-                samesite="lax",
-                path="/",
-            )
-            return redirect_resp
+            oauth_code = _make_oauth_code(str(user["id"]), max_age=60)
+            query = urlencode({"oauth_code": oauth_code})
+            return RedirectResponse(f"{FRONTEND_URL}/login?{query}")
     except Exception:
         return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
 
+@router.post("/exchange")
+async def exchange_oauth_code(request: Request, response: Response, body: ExchangeRequest):
+    await _check_rate_limit(request, "exchange", limit=20, window_seconds=60)
+    user_id, exp, nonce = _verify_oauth_code(body.code)
+    await _consume_oauth_nonce(nonce, exp)
+
+    status, rows = await _supabase_request(
+        "GET",
+        "users",
+        params={"id": f"eq.{user_id}", "select": "id,username"},
+    )
+    if status != 200 or not rows:
+        raise HTTPException(status_code=401, detail="User not found for OAuth code")
+
+    user = rows[0]
+    uid = str(user["id"])
+    token = _make_token(uid)
+    _set_session_cookie(response, token)
+    return {"id": uid, "username": user["username"], "session_token": token}
+
+
+@router.post("/logout")
+async def logout(response: Response):
+    response.delete_cookie(
+        key="session_token",
+        path="/",
+        samesite=_COOKIE_SAMESITE,
+        secure=IS_SECURE_COOKIE,
+    )
+    return {"authenticated": False}
+
+
 @router.get("/me")
-async def get_current_user(request: Request, authorization: str | None = None):
+async def get_current_user(request: Request, authorization: str | None = Header(default=None)):
     token = None
     if authorization and authorization.startswith("Bearer "):
         token = authorization.split("Bearer ", 1)[1].strip()
@@ -323,4 +507,3 @@ async def get_current_user(request: Request, authorization: str | None = None):
         raise HTTPException(status_code=401, detail="Not authenticated")
     user_id = verify_token(token)
     return {"id": user_id, "authenticated": True}
-

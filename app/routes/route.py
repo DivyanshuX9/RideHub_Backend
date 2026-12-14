@@ -1,9 +1,13 @@
 import os
+import re
 import math
 import time
 import logging
+import threading
 import httpx
 from fastapi import APIRouter, HTTPException
+from app.cache import AsyncSingleflightTTLCache
+from app.http_client import managed_http_client
 from app.models.schemas import RouteRequest, RouteResponse
 
 logger = logging.getLogger(__name__)
@@ -19,7 +23,105 @@ OSRM_HOSTS = [
 # In-memory circuit-breaker / cooldown tracker for exhausted or rate-limited providers
 # Maps provider name -> expiration timestamp (epoch seconds)
 _provider_cooldowns: dict[str, float] = {}
+_cooldown_lock = threading.Lock()
 COOLDOWN_SECONDS = float(os.getenv("ROUTING_COOLDOWN_SECONDS", "60.0"))
+
+# Bounded TTL LRU + singleflight route cache (stores road geometry/metrics, never haversine)
+_route_cache = AsyncSingleflightTTLCache(max_entries=2000, default_ttl=3600.0)
+
+
+def clear_route_cache() -> None:
+    _route_cache.clear()
+
+
+_STATE_SYNONYMS: dict[str, str] = {
+    # Union Territories & NCR
+    "delhi": "delhi",
+    "new delhi": "delhi",
+    "nct of delhi": "delhi",
+    "national capital territory of delhi": "delhi",
+    "chandigarh": "chandigarh",
+    "puducherry": "puducherry",
+    "pondicherry": "puducherry",
+    "jammu and kashmir": "jammu and kashmir",
+    "jammu & kashmir": "jammu and kashmir",
+    "ladakh": "ladakh",
+    "andaman and nicobar islands": "andaman and nicobar islands",
+    "dadra and nagar haveli and daman and diu": "dadra and nagar haveli and daman and diu",
+    "lakshadweep": "lakshadweep",
+    # Indian States
+    "andhra pradesh": "andhra pradesh",
+    "arunachal pradesh": "arunachal pradesh",
+    "assam": "assam",
+    "bihar": "bihar",
+    "chhattisgarh": "chhattisgarh",
+    "goa": "goa",
+    "gujarat": "gujarat",
+    "haryana": "haryana",
+    "himachal pradesh": "himachal pradesh",
+    "jharkhand": "jharkhand",
+    "karnataka": "karnataka",
+    "kerala": "kerala",
+    "madhya pradesh": "madhya pradesh",
+    "maharashtra": "maharashtra",
+    "manipur": "manipur",
+    "meghalaya": "meghalaya",
+    "mizoram": "mizoram",
+    "nagaland": "nagaland",
+    "odisha": "odisha",
+    "orissa": "odisha",
+    "punjab": "punjab",
+    "rajasthan": "rajasthan",
+    "sikkim": "sikkim",
+    "tamil nadu": "tamil nadu",
+    "tamilnadu": "tamil nadu",
+    "telangana": "telangana",
+    "tripura": "tripura",
+    "uttar pradesh": "uttar pradesh",
+    "uttarakhand": "uttarakhand",
+    "west bengal": "west bengal",
+    # Major City -> State mappings (for 1-2 part names like "Airport, Chennai" or "Gurugram")
+    "gurugram": "haryana",
+    "gurgaon": "haryana",
+    "faridabad": "haryana",
+    "noida": "uttar pradesh",
+    "greater noida": "uttar pradesh",
+    "ghaziabad": "uttar pradesh",
+    "lucknow": "uttar pradesh",
+    "kanpur": "uttar pradesh",
+    "chennai": "tamil nadu",
+    "madras": "tamil nadu",
+    "coimbatore": "tamil nadu",
+    "madurai": "tamil nadu",
+    "bengaluru": "karnataka",
+    "bangalore": "karnataka",
+    "mysuru": "karnataka",
+    "mysore": "karnataka",
+    "mumbai": "maharashtra",
+    "bombay": "maharashtra",
+    "pune": "maharashtra",
+    "thane": "maharashtra",
+    "navi mumbai": "maharashtra",
+    "nagpur": "maharashtra",
+    "hyderabad": "telangana",
+    "secunderabad": "telangana",
+    "kolkata": "west bengal",
+    "calcutta": "west bengal",
+    "kochi": "kerala",
+    "thiruvananthapuram": "kerala",
+    "ahmedabad": "gujarat",
+    "surat": "gujarat",
+    "vadodara": "gujarat",
+    "jaipur": "rajasthan",
+    "udaipur": "rajasthan",
+    "visakhapatnam": "andhra pradesh",
+    "vijayawada": "andhra pradesh",
+    "bhubaneswar": "odisha",
+    "patna": "bihar",
+    "indore": "madhya pradesh",
+    "bhopal": "madhya pradesh",
+    "guwahati": "assam",
+}
 
 
 def get_google_maps_key() -> str:
@@ -52,24 +154,37 @@ def get_here_key() -> str:
 
 
 def _is_provider_on_cooldown(provider: str) -> bool:
-    expiry = _provider_cooldowns.get(provider, 0.0)
-    return time.time() < expiry
+    with _cooldown_lock:
+        expiry = _provider_cooldowns.get(provider, 0.0)
+        return time.time() < expiry
 
 
 def _mark_provider_exhausted(provider: str, reason: str = ""):
-    _provider_cooldowns[provider] = time.time() + COOLDOWN_SECONDS
+    with _cooldown_lock:
+        _provider_cooldowns[provider] = time.time() + COOLDOWN_SECONDS
     logger.warning(
         f"Routing provider '{provider}' marked exhausted/rate-limited for {COOLDOWN_SECONDS}s. Reason: {reason}"
     )
 
 
 def _clear_provider_cooldown(provider: str):
-    _provider_cooldowns.pop(provider, None)
+    with _cooldown_lock:
+        _provider_cooldowns.pop(provider, None)
 
 
 def _extract_state(name: str) -> str:
-    parts = [p.strip().lower() for p in (name or "").split(",") if p.strip()]
-    return parts[-2] if len(parts) >= 2 else ""
+    if not name:
+        return ""
+    parts = [p.strip().lower() for p in name.split(",") if p.strip()]
+    # Scan right-to-left so country/pincode tokens are skipped and street/neighborhood
+    # tokens never masquerade as state names.
+    for part in reversed(parts):
+        cleaned = re.sub(r"\b\d{5,6}\b", "", part).strip(" -.")
+        if not cleaned or cleaned in ("india", "in"):
+            continue
+        if cleaned in _STATE_SYNONYMS:
+            return _STATE_SYNONYMS[cleaned]
+    return ""
 
 
 def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -84,32 +199,39 @@ def decode_polyline(polyline_str: str) -> list[list[float]]:
     """Decode Google encoded polyline string to list of [lat, lon] coordinates."""
     if not polyline_str:
         return []
-    index, lat, lng = 0, 0, 0
-    coordinates = []
-    length = len(polyline_str)
-    while index < length:
-        b, shift, result = 0, 0, 0
-        while True:
-            b = ord(polyline_str[index]) - 63
-            index += 1
-            result |= (b & 0x1F) << shift
-            shift += 5
-            if b < 0x20:
-                break
-        dlat = ~(result >> 1) if (result & 1) else (result >> 1)
-        lat += dlat
-        shift, result = 0, 0
-        while True:
-            b = ord(polyline_str[index]) - 63
-            index += 1
-            result |= (b & 0x1F) << shift
-            shift += 5
-            if b < 0x20:
-                break
-        dlng = ~(result >> 1) if (result & 1) else (result >> 1)
-        lng += dlng
-        coordinates.append([round(lat * 1e-5, 5), round(lng * 1e-5, 5)])
-    return coordinates
+    try:
+        index, lat, lng = 0, 0, 0
+        coordinates: list[list[float]] = []
+        length = len(polyline_str)
+        while index < length:
+            b, shift, result = 0, 0, 0
+            while True:
+                if index >= length:
+                    return []
+                b = ord(polyline_str[index]) - 63
+                index += 1
+                result |= (b & 0x1F) << shift
+                shift += 5
+                if b < 0x20:
+                    break
+            dlat = ~(result >> 1) if (result & 1) else (result >> 1)
+            lat += dlat
+            shift, result = 0, 0
+            while True:
+                if index >= length:
+                    return []
+                b = ord(polyline_str[index]) - 63
+                index += 1
+                result |= (b & 0x1F) << shift
+                shift += 5
+                if b < 0x20:
+                    break
+            dlng = ~(result >> 1) if (result & 1) else (result >> 1)
+            lng += dlng
+            coordinates.append([round(lat * 1e-5, 5), round(lng * 1e-5, 5)])
+        return coordinates
+    except Exception:
+        return []
 
 
 # HERE Flexible Polyline Decoding Specification Table
@@ -354,13 +476,13 @@ async def _fetch_google_route(
 
     # Fallback to Directions API (Legacy)
     try:
-        dir_url = (
-            f"https://maps.googleapis.com/maps/api/directions/json"
-            f"?origin={payload.from_lat},{payload.from_lon}"
-            f"&destination={payload.to_lat},{payload.to_lon}"
-            f"&key={key}"
-        )
-        res = await client.get(dir_url, timeout=5.0)
+        dir_url = "https://maps.googleapis.com/maps/api/directions/json"
+        dir_params = {
+            "origin": f"{payload.from_lat},{payload.from_lon}",
+            "destination": f"{payload.to_lat},{payload.to_lon}",
+            "key": key,
+        }
+        res = await client.get(dir_url, params=dir_params, timeout=5.0)
         if res.status_code == 200:
             data = res.json()
             if data.get("status") == "OK" and data.get("routes"):
@@ -437,14 +559,15 @@ def get_routing_order() -> list[str]:
     return providers
 
 
-@router.post("/", response_model=RouteResponse)
-async def get_route(payload: RouteRequest):
+async def _compute_route_geometry(
+    payload: RouteRequest,
+) -> tuple[float, int, list[list[float]], str]:
     route_data: tuple[float, int, list[list[float]]] | None = None
     active_provider: str = "haversine"
 
     provider_order = get_routing_order()
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with managed_http_client(timeout=15.0, httpx_module=httpx) as client:
         for provider_name in provider_order:
             fetcher = PROVIDER_FETCHERS.get(provider_name)
             if not fetcher:
@@ -466,9 +589,28 @@ async def get_route(payload: RouteRequest):
     else:
         dist_km, dur_min, poly = route_data
 
+    return dist_km, dur_min, poly, active_provider
+
+
+@router.post("/", response_model=RouteResponse)
+async def get_route(payload: RouteRequest):
+    cache_key = (
+        f"{round(payload.from_lat, 4):.4f},{round(payload.from_lon, 4):.4f}"
+        f"->{round(payload.to_lat, 4):.4f},{round(payload.to_lon, 4):.4f}"
+    )
+
+    dist_km, dur_min, poly, active_provider = await _route_cache.get_or_set(
+        cache_key,
+        lambda: _compute_route_geometry(payload),
+        should_cache=lambda val: val[3] != "haversine",
+    )
+
     state_a = _extract_state(payload.from_name)
     state_b = _extract_state(payload.to_name)
-    is_interstate = bool(state_a and state_b and state_a != state_b)
+    if state_a and state_b:
+        is_interstate = state_a != state_b
+    else:
+        is_interstate = dist_km > 60.0
 
     return RouteResponse(
         distance_km=dist_km,

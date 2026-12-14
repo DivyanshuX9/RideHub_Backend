@@ -5,7 +5,7 @@ from fastapi import Request
 from strawberry.types import Info
 
 from app.models.schemas import Booking, RouteRequest, SearchRequest
-from app.routes.bookings import _resolve_user, fetch_user_bookings, persist_booking
+from app.routes.bookings import _resolve_user, cancel_user_booking, fetch_user_bookings, persist_booking
 from app.routes.rides import _log_search, compute_ride_options
 from app.routes.route import get_route
 
@@ -29,6 +29,11 @@ class RideOptionType:
     distance: float
     eco_friendly: bool
     is_public: bool
+    operator: str
+    is_estimate: bool
+    fare_note: str
+    redirect_url: str
+    redirect_label: str
 
 
 @strawberry.type
@@ -119,6 +124,10 @@ class Query:
             and input.to_lon is not None
         )
 
+        distance_km: Optional[float] = None
+        duration_min: Optional[int] = None
+        is_interstate = False
+
         if has_coords:
             route_req = RouteRequest(
                 from_lat=input.from_lat,  # type: ignore[arg-type]
@@ -129,6 +138,9 @@ class Query:
                 to_name=input.to_location,
             )
             route_res = await get_route(route_req)
+            distance_km = route_res.distance_km
+            duration_min = route_res.duration_min
+            is_interstate = route_res.is_interstate
             route_info = RouteInfoType(
                 distance_km=route_res.distance_km,
                 duration_min=route_res.duration_min,
@@ -147,8 +159,18 @@ class Query:
                 distance=opt.distance,
                 eco_friendly=opt.eco_friendly,
                 is_public=opt.is_public,
+                operator=opt.operator,
+                is_estimate=opt.is_estimate,
+                fare_note=opt.fare_note,
+                redirect_url=opt.redirect_url,
+                redirect_label=opt.redirect_label,
             )
-            for opt in compute_ride_options(search_req)
+            for opt in compute_ride_options(
+                search_req,
+                distance_km=distance_km,
+                duration_min=duration_min,
+                is_interstate=is_interstate,
+            )
         ]
 
         # Fire-and-forget search logging when running inside an event loop
@@ -194,6 +216,14 @@ class Mutation:
         )
         saved = await persist_booking(caller_id, booking)
         return _to_booking_type(saved)
+
+    @strawberry.mutation
+    async def cancel_booking(self, info: Info, booking_id: str) -> BookingType:
+        """Cancel a booking owned by the authenticated caller."""
+        request: Request = info.context["request"]
+        caller_id = _resolve_request_user(request)
+        canceled = await cancel_user_booking(caller_id, booking_id)
+        return _to_booking_type(canceled)
 
 
 schema = strawberry.Schema(query=Query, mutation=Mutation)

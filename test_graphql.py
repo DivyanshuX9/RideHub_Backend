@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from starlette.requests import Request
 from app.graphql_schema import schema
 from app.routes.auth import _make_token
-from app.routes.route import _clear_provider_cooldown
+from app.routes.route import _clear_provider_cooldown, clear_route_cache
 
 
 class FakeResponse:
@@ -86,6 +86,11 @@ query TripSearch($input: TripSearchInput!, $includePolyline: Boolean!) {
       distance
       ecoFriendly
       isPublic
+      operator
+      isEstimate
+      fareNote
+      redirectUrl
+      redirectLabel
     }
   }
 }
@@ -125,9 +130,20 @@ mutation CreateBooking($input: CreateBookingInput!) {
 }
 """
 
+CANCEL_BOOKING_MUTATION = """
+mutation CancelBooking($bookingId: String!) {
+  cancelBooking(bookingId: $bookingId) {
+    id
+    userId
+    status
+  }
+}
+"""
+
 
 def test_graphql_trip_search_with_and_without_polyline():
     print("\n--- Test GraphQL tripSearch Query (@include polyline) ---", flush=True)
+    clear_route_cache()
     _clear_provider_cooldown("tomtom")
     _clear_provider_cooldown("here")
     _clear_provider_cooldown("google")
@@ -168,14 +184,20 @@ def test_graphql_trip_search_with_and_without_polyline():
         assert data["route"]["provider"] == "here"
         assert data["route"]["distanceKm"] == 18.5
         assert len(data["route"]["polyline"]) == 4
-        assert len(data["rides"]) == 7
+        assert len(data["rides"]) == 9
+        for ride in data["rides"]:
+            assert ride["operator"]
+            assert ride["isEstimate"] is True
+            assert ride["fareNote"]
+            assert ride["redirectUrl"].startswith("https://")
+            assert ride["redirectLabel"]
 
         # Now omit polyline via @include(if: false)
         variables["includePolyline"] = False
         res_without = run_coro(schema.execute(TRIP_SEARCH_QUERY, variable_values=variables))
         assert res_without.errors is None
         assert "polyline" not in res_without.data["tripSearch"]["route"]
-        assert len(res_without.data["tripSearch"]["rides"]) == 7
+        assert len(res_without.data["tripSearch"]["rides"]) == 9
 
     print("[PASS] GraphQL tripSearch returns combined route + rides and respects @include(if: $includePolyline)", flush=True)
 
@@ -294,6 +316,72 @@ def test_graphql_create_booking_mutation():
     print("[PASS] GraphQL createBooking mutation persists and rejects cross-user writes", flush=True)
 
 
+def test_graphql_cancel_booking_mutation():
+    print("\n--- Test GraphQL cancelBooking Mutation & IDOR Defense ---", flush=True)
+    owner_token = _make_token("usr_gql_owner")
+    attacker_token = _make_token("usr_gql_attacker")
+
+    booking_row = {
+        "id": "bk-cancel-1",
+        "user_id": "usr_gql_owner",
+        "from_location": "Guindy",
+        "to_location": "Tidel Park",
+        "service": "Uber",
+        "ride_type": "Uber Go",
+        "price": 145.0,
+        "distance": 8.2,
+        "duration": 20,
+        "status": "scheduled",
+    }
+
+    class CancelMockClient(MockClient):
+        async def patch(self, url, params=None, headers=None, json=None, timeout=None):
+            return self.handler("PATCH", url, params, headers, json)
+
+    def handler(method, url, params, headers, body):
+        if method == "GET":
+            return FakeResponse(200, [dict(booking_row)])
+        if method == "PATCH":
+            updated = {**booking_row, **(body or {})}
+            return FakeResponse(200, [updated])
+        return FakeResponse(404)
+
+    with patch("app.routes.bookings.httpx.AsyncClient", lambda *a, **kw: CancelMockClient(handler)):
+        # 1. Unauthenticated must fail
+        unauth_res = run_coro(
+            schema.execute(
+                CANCEL_BOOKING_MUTATION,
+                variable_values={"bookingId": "bk-cancel-1"},
+                context_value={"request": make_request({})},
+            )
+        )
+        assert unauth_res.errors is not None
+
+        # 2. Attacker cannot cancel owner's booking
+        idor_res = run_coro(
+            schema.execute(
+                CANCEL_BOOKING_MUTATION,
+                variable_values={"bookingId": "bk-cancel-1"},
+                context_value={"request": make_request({"Authorization": f"Bearer {attacker_token}"})},
+            )
+        )
+        assert idor_res.errors is not None
+
+        # 3. Owner cancels successfully
+        ok_res = run_coro(
+            schema.execute(
+                CANCEL_BOOKING_MUTATION,
+                variable_values={"bookingId": "bk-cancel-1"},
+                context_value={"request": make_request({"Authorization": f"Bearer {owner_token}"})},
+            )
+        )
+        assert ok_res.errors is None, f"Unexpected errors: {ok_res.errors}"
+        assert ok_res.data["cancelBooking"]["id"] == "bk-cancel-1"
+        assert ok_res.data["cancelBooking"]["status"] == "canceled"
+
+    print("[PASS] GraphQL cancelBooking mutation enforces ownership and cancels booking", flush=True)
+
+
 def test_fastapi_mounts_graphql():
     print("\n--- Test FastAPI App Mounts /graphql ---", flush=True)
     from main import app
@@ -307,6 +395,7 @@ def run_all():
     test_graphql_trip_search_with_and_without_polyline()
     test_graphql_bookings_auth_and_idor()
     test_graphql_create_booking_mutation()
+    test_graphql_cancel_booking_mutation()
     test_fastapi_mounts_graphql()
     print("\n================ ALL GRAPHQL TESTS PASSED ================", flush=True)
 

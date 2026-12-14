@@ -2,6 +2,7 @@ import uuid
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Header
 from typing import Optional
+from app.http_client import managed_http_client
 from app.models.schemas import Booking
 from app.database import supabase_headers, rest
 from app.routes.auth import verify_token
@@ -32,7 +33,7 @@ def _resolve_user(
         except Exception:
             raise HTTPException(status_code=401, detail="Invalid session token")
 
-    # 2. Allow guest caller if explicitly marked
+    # 2. Allow guest caller if explicitly marked (read-only)
     if x_user_id and x_user_id.strip() == "guest":
         return "guest"
 
@@ -45,11 +46,13 @@ def _resolve_user(
 
 async def persist_booking(caller_id: str, booking: Booking) -> Booking:
     """Enforce ownership and persist a new booking to Supabase."""
+    if caller_id == "guest":
+        raise HTTPException(status_code=401, detail="Sign in required to save bookings")
     if booking.user_id != caller_id:
         raise HTTPException(status_code=403, detail="Cannot create booking for another user")
     booking.id = str(uuid.uuid4())
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with managed_http_client(timeout=10.0, httpx_module=httpx) as client:
         r = await client.post(
             rest("bookings"),
             headers=supabase_headers(),
@@ -68,7 +71,7 @@ async def fetch_user_bookings(caller_id: str, user_id: str) -> list[Booking]:
     if user_id != caller_id:
         raise HTTPException(status_code=403, detail="Cannot access another user's bookings")
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with managed_http_client(timeout=10.0, httpx_module=httpx) as client:
         r = await client.get(
             rest("bookings"),
             headers=supabase_headers(),
@@ -77,6 +80,41 @@ async def fetch_user_bookings(caller_id: str, user_id: str) -> list[Booking]:
         if r.status_code != 200:
             raise HTTPException(status_code=500, detail="Failed to fetch bookings")
         return [Booking(**row) for row in r.json()]
+
+
+async def cancel_user_booking(caller_id: str, booking_id: str) -> Booking:
+    """Enforce ownership and cancel a booking in Supabase."""
+    if caller_id == "guest":
+        raise HTTPException(status_code=401, detail="Sign in required to cancel bookings")
+
+    async with managed_http_client(timeout=10.0, httpx_module=httpx) as client:
+        lookup = await client.get(
+            rest("bookings"),
+            headers=supabase_headers(),
+            params={"id": f"eq.{booking_id}", "select": "*"},
+        )
+        if lookup.status_code != 200:
+            raise HTTPException(status_code=500, detail="Failed to fetch booking")
+        rows = lookup.json()
+        if not rows:
+            raise HTTPException(status_code=404, detail="Booking not found")
+
+        existing = rows[0]
+        if str(existing.get("user_id")) != caller_id:
+            raise HTTPException(status_code=403, detail="Cannot cancel another user's booking")
+
+        updated = await client.patch(
+            rest("bookings"),
+            headers=supabase_headers(),
+            params={"id": f"eq.{booking_id}", "user_id": f"eq.{caller_id}"},
+            json={"status": "canceled"},
+        )
+        if updated.status_code not in (200, 204):
+            raise HTTPException(status_code=500, detail="Failed to cancel booking")
+        data = updated.json() if updated.status_code == 200 and updated.text else None
+        if isinstance(data, list) and data:
+            return Booking(**data[0])
+        return Booking(**{**existing, "status": "canceled"})
 
 
 @router.post("/", response_model=Booking)
@@ -101,3 +139,14 @@ async def get_bookings(
         return []
     caller_id = _resolve_user(x_user_id, authorization, request.cookies.get("session_token"))
     return await fetch_user_bookings(caller_id, user_id)
+
+
+@router.patch("/{booking_id}/cancel", response_model=Booking)
+async def cancel_booking(
+    request: Request,
+    booking_id: str,
+    x_user_id: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    caller_id = _resolve_user(x_user_id, authorization, request.cookies.get("session_token"))
+    return await cancel_user_booking(caller_id, booking_id)

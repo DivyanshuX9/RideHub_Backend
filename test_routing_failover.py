@@ -21,6 +21,7 @@ from app.routes.route import (
     _clear_provider_cooldown,
     get_routing_order,
     get_route,
+    clear_route_cache,
 )
 
 
@@ -211,6 +212,7 @@ def test_here_exhaustion_triggers_cooldown():
 
 def test_failover_tomtom_exhausted_to_here():
     print("\n--- Test Failover: TomTom Exhausted -> HERE Overtakes ---", flush=True)
+    clear_route_cache()
     _clear_provider_cooldown("tomtom")
     _clear_provider_cooldown("here")
 
@@ -253,6 +255,7 @@ def test_failover_tomtom_exhausted_to_here():
 
 def test_failover_both_exhausted_to_haversine():
     print("\n--- Test Failover: Both Exhausted -> Haversine Degraded Fallback ---", flush=True)
+    clear_route_cache()
     _clear_provider_cooldown("tomtom")
     _clear_provider_cooldown("here")
 
@@ -365,6 +368,7 @@ def test_osrm_cooldown_on_all_mirrors_exhausted():
 
 def test_full_failover_chain_cascading():
     print("\n--- Test Full Cascading Failover: TomTom -> HERE -> Google -> OSRM ---", flush=True)
+    clear_route_cache()
     _clear_provider_cooldown("tomtom")
     _clear_provider_cooldown("here")
     _clear_provider_cooldown("google")

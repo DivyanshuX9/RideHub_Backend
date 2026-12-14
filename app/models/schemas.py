@@ -37,6 +37,11 @@ class RideOption(BaseModel):
     distance: float
     eco_friendly: bool
     is_public: bool = False
+    operator: str = ""
+    is_estimate: bool = True
+    fare_note: str = ""
+    redirect_url: str = ""
+    redirect_label: str = ""
 
 
 class Booking(BaseModel):
