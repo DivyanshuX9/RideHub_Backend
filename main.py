@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from strawberry.fastapi import GraphQLRouter
 from app.http_client import close_http_client
-from app.routes import rides, bookings, route, auth, geocode
+from app.routes import rides, bookings, route, auth, geocode, transit
 from app.graphql_schema import schema, get_graphql_context
 
 # Fail fast if critical env vars are missing
@@ -66,6 +66,7 @@ app.include_router(rides.router)
 app.include_router(bookings.router)
 app.include_router(auth.router)
 app.include_router(geocode.router)
+app.include_router(transit.router)
 
 graphql_app = GraphQLRouter(schema, context_getter=get_graphql_context)
 app.include_router(graphql_app, prefix="/graphql")

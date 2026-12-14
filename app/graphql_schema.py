@@ -4,6 +4,7 @@ import strawberry
 from fastapi import Request
 from strawberry.types import Info
 
+from app.chennai_gtfs import find_chennai_bus_routes
 from app.models.schemas import Booking, RouteRequest, SearchRequest
 from app.routes.bookings import _resolve_user, cancel_user_booking, fetch_user_bookings, persist_booking
 from app.routes.rides import _log_search, compute_ride_options
@@ -37,9 +38,38 @@ class RideOptionType:
 
 
 @strawberry.type
+class BusStopType:
+    stop_id: str
+    name: str
+    lat: float
+    lon: float
+    offset_min: int
+
+
+@strawberry.type
+class BusRouteMatchType:
+    route_number: str
+    route_name: str
+    from_stop: str
+    to_stop: str
+    walk_from_km: float
+    walk_to_km: float
+    next_departure: str
+    wait_min: int
+    headway_min: int
+    ride_min: int
+    fare: float
+    stop_count: int
+    is_transfer: bool
+    transfer_stop_name: Optional[str]
+    stops: list[BusStopType]
+
+
+@strawberry.type
 class TripSearchResultType:
     route: Optional[RouteInfoType]
     rides: list[RideOptionType]
+    bus_routes: list[BusRouteMatchType]
 
 
 @strawberry.type
@@ -149,6 +179,17 @@ class Query:
                 provider=route_res.provider,
             )
 
+        matched_bus_routes = (
+            find_chennai_bus_routes(
+                from_lat=input.from_lat,
+                from_lon=input.from_lon,
+                to_lat=input.to_lat,
+                to_lon=input.to_lon,
+            )
+            if has_coords and not is_interstate
+            else []
+        )
+
         ride_options = [
             RideOptionType(
                 id=opt.id,
@@ -170,7 +211,38 @@ class Query:
                 distance_km=distance_km,
                 duration_min=duration_min,
                 is_interstate=is_interstate,
+                bus_routes=matched_bus_routes,
             )
+        ]
+
+        gql_bus_routes = [
+            BusRouteMatchType(
+                route_number=br["route_number"],
+                route_name=br["route_name"],
+                from_stop=br["from_stop"],
+                to_stop=br["to_stop"],
+                walk_from_km=br["walk_from_km"],
+                walk_to_km=br["walk_to_km"],
+                next_departure=br["next_departure"],
+                wait_min=br["wait_min"],
+                headway_min=br["headway_min"],
+                ride_min=br["ride_min"],
+                fare=br["fare"],
+                stop_count=br["stop_count"],
+                is_transfer=bool(br.get("is_transfer", False)),
+                transfer_stop_name=br.get("transfer_stop_name"),
+                stops=[
+                    BusStopType(
+                        stop_id=st["stop_id"],
+                        name=st["name"],
+                        lat=st["lat"],
+                        lon=st["lon"],
+                        offset_min=st["offset_min"],
+                    )
+                    for st in br.get("stops", [])
+                ],
+            )
+            for br in matched_bus_routes
         ]
 
         # Fire-and-forget search logging when running inside an event loop
@@ -180,7 +252,7 @@ class Query:
         except RuntimeError:
             pass
 
-        return TripSearchResultType(route=route_info, rides=ride_options)
+        return TripSearchResultType(route=route_info, rides=ride_options, bus_routes=gql_bus_routes)
 
     @strawberry.field
     async def bookings(self, info: Info, user_id: Optional[str] = None) -> list[BookingType]:

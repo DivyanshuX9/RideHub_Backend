@@ -10,6 +10,7 @@ from app.models.schemas import RideOption, RouteRequest, SearchRequest
 from app.database import supabase_headers, rest
 from app.routes.route import get_route
 from app.transit_data import estimate_transit_option
+from app.chennai_gtfs import find_chennai_bus_routes
 
 router = APIRouter(prefix="/rides", tags=["rides"])
 
@@ -112,12 +113,27 @@ async def _log_search(from_loc: str, to_loc: str):
         pass
 
 
+def _format_bus_gtfs_note(top: dict) -> str:
+    wait_min = int(top.get("wait_min") or 0)
+    headway = int(top.get("headway_min") or 15)
+    next_dep = top.get("next_departure") or "Scheduled"
+    if wait_min <= 90:
+        timing = f"Next {next_dep} ({wait_min} min)"
+    else:
+        timing = f"Next {next_dep} · ~{headway} min headway"
+    return (
+        f"MTC {top['route_number']} · {top['from_stop']} → {top['to_stop']} · "
+        f"{timing} · {top['stop_count']} stops"
+    )
+
+
 def compute_ride_options(
     payload: SearchRequest,
     distance_km: Optional[float] = None,
     duration_min: Optional[int] = None,
     is_interstate: bool = False,
     now_ist: Optional[datetime] = None,
+    bus_routes: Optional[list[dict]] = None,
 ) -> list[RideOption]:
     if not payload.from_location or not payload.to_location:
         raise HTTPException(status_code=400, detail="Both locations required")
@@ -136,6 +152,15 @@ def compute_ride_options(
         distance = 10.0
 
     multiplier, time_note, is_night = _ist_time_factor(now_ist)
+    matched_bus_routes = bus_routes
+    if matched_bus_routes is None and not is_interstate:
+        matched_bus_routes = find_chennai_bus_routes(
+            from_lat=payload.from_lat,
+            from_lon=payload.from_lon,
+            to_lat=payload.to_lat,
+            to_lon=payload.to_lon,
+            now_ist=now_ist,
+        )
     results: list[RideOption] = []
 
     for ride in RIDE_CATALOG:
@@ -156,19 +181,30 @@ def compute_ride_options(
                 to_lon=payload.to_lon,
                 is_night=is_night,
             )
+            ride_type = ride["type"]
+            eta_min = transit["eta_min"]
+            fare_amt = transit["fare"]
+            fare_note = transit["fare_note"]
+            if ride["service"] == "Bus" and matched_bus_routes:
+                top_bus = matched_bus_routes[0]
+                ride_type = f"MTC {top_bus['route_number']}"
+                eta_min = max(2, int(top_bus["ride_min"]) + min(int(top_bus["wait_min"]), int(top_bus["headway_min"])))
+                fare_amt = float(top_bus["fare"])
+                fare_note = _format_bus_gtfs_note(top_bus)
+
             results.append(
                 RideOption(
                     id=ride["id"],
                     service=ride["service"],
-                    type=ride["type"],
-                    estimated_time=transit["eta_min"],
-                    estimated_price=transit["fare"],
+                    type=ride_type,
+                    estimated_time=eta_min,
+                    estimated_price=fare_amt,
                     distance=distance,
                     eco_friendly=ride["eco"],
                     is_public=True,
                     operator=transit["operator"],
                     is_estimate=True,
-                    fare_note=transit["fare_note"],
+                    fare_note=fare_note,
                     redirect_url=redirect_url,
                     redirect_label=redirect_label,
                 )
