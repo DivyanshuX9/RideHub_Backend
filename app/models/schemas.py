@@ -70,6 +70,72 @@ class BusRouteMatch(BaseModel):
     stops: list[BusStopInfo] = []
 
 
+class MetroStationSummary(BaseModel):
+    station_id: str
+    name: str
+    lines: list[str]
+    lat: float
+    lon: float
+    walk_km: float
+    walk_min: int
+    next_departure: Optional[str] = None
+    wait_min: Optional[int] = None
+    headway_min: int = 8
+    is_interchange: bool = False
+
+
+class MetroCorridorNode(BaseModel):
+    station_id: str
+    name: str
+    lines: list[str]
+    lat: float
+    lon: float
+    is_interchange: bool = False
+
+
+class UpcomingBusSummary(BaseModel):
+    route_number: str
+    route_name: str
+    from_stop: str
+    to_stop: Optional[str] = None
+    walk_from_km: float
+    walk_from_min: int
+    next_departure: str
+    wait_min: int
+    headway_min: int
+    ride_min: Optional[int] = None
+    fare: Optional[float] = None
+    stop_count: int = 0
+
+
+class ModeEtaComparison(BaseModel):
+    mode: str
+    label: str
+    available: bool
+    total_eta_min: Optional[int] = None
+    walk_min: int = 0
+    wait_min: int = 0
+    ride_min: int = 0
+    transfer_min: int = 0
+    fare: Optional[float] = None
+    summary: str = ""
+    feeder_bus_route: Optional[str] = None
+    transfer_station: Optional[str] = None
+    unavailable_reason: Optional[str] = None
+
+
+class TransitSummary(BaseModel):
+    in_chennai_coverage: bool
+    nearest_metro_origin: Optional[MetroStationSummary] = None
+    nearest_metro_dest: Optional[MetroStationSummary] = None
+    metro_corridor_stations: list[MetroCorridorNode] = []
+    upcoming_bus: Optional[UpcomingBusSummary] = None
+    bus_only: ModeEtaComparison
+    metro_only: ModeEtaComparison
+    bus_plus_metro: ModeEtaComparison
+    fastest_public_mode: Optional[str] = None
+
+
 class Booking(BaseModel):
     id: Optional[str] = None
     user_id: str = Field(..., min_length=1, max_length=100)

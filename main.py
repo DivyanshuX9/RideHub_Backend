@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import logging
 import os
 import sys
 from dotenv import load_dotenv
@@ -7,10 +8,14 @@ load_dotenv()
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from strawberry.fastapi import GraphQLRouter
+from app import chennai_gtfs, chennai_metro
 from app.http_client import close_http_client
 from app.routes import rides, bookings, route, auth, geocode, transit
 from app.graphql_schema import schema, get_graphql_context
+
+logger = logging.getLogger(__name__)
 
 # Fail fast if critical env vars are missing
 _required = ["SUPABASE_URL", "SUPABASE_SERVICE_KEY"]
@@ -30,6 +35,14 @@ if _missing:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    try:
+        chennai_gtfs._get_index()
+    except Exception as exc:
+        logger.warning("Failed to preload Chennai MTC GTFS index: %s", exc)
+    try:
+        chennai_metro._get_index()
+    except Exception as exc:
+        logger.warning("Failed to preload Chennai CMRL Metro index: %s", exc)
     try:
         yield
     finally:
@@ -60,6 +73,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-User-Id"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 app.include_router(route.router)
 app.include_router(rides.router)

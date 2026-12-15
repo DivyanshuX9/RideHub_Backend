@@ -561,7 +561,7 @@ def get_routing_order() -> list[str]:
 
 async def _compute_route_geometry(
     payload: RouteRequest,
-) -> tuple[float, int, list[list[float]], str]:
+) -> tuple[float, int, tuple[tuple[float, float], ...], str]:
     route_data: tuple[float, int, list[list[float]]] | None = None
     active_provider: str = "haversine"
 
@@ -584,12 +584,16 @@ async def _compute_route_geometry(
         h_dist = round(_haversine(payload.from_lat, payload.from_lon, payload.to_lat, payload.to_lon), 2)
         dist_km = max(0.5, round(h_dist * 1.25, 2))  # road factor
         dur_min = max(1, round((dist_km / 35.0) * 60))
-        poly = [[payload.from_lat, payload.from_lon], [payload.to_lat, payload.to_lon]]
+        poly_tuple: tuple[tuple[float, float], ...] = (
+            (float(payload.from_lat), float(payload.from_lon)),
+            (float(payload.to_lat), float(payload.to_lon)),
+        )
         active_provider = "haversine"
     else:
         dist_km, dur_min, poly = route_data
+        poly_tuple = tuple((float(pt[0]), float(pt[1])) for pt in poly)
 
-    return dist_km, dur_min, poly, active_provider
+    return dist_km, dur_min, poly_tuple, active_provider
 
 
 @router.post("/", response_model=RouteResponse)
@@ -599,11 +603,12 @@ async def get_route(payload: RouteRequest):
         f"->{round(payload.to_lat, 4):.4f},{round(payload.to_lon, 4):.4f}"
     )
 
-    dist_km, dur_min, poly, active_provider = await _route_cache.get_or_set(
+    dist_km, dur_min, poly_tuple, active_provider = await _route_cache.get_or_set(
         cache_key,
         lambda: _compute_route_geometry(payload),
         should_cache=lambda val: val[3] != "haversine",
     )
+    poly = [[lat, lon] for lat, lon in poly_tuple]
 
     state_a = _extract_state(payload.from_name)
     state_b = _extract_state(payload.to_name)

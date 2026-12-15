@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import bisect
+import copy
 import gzip
 import json
 import math
 import threading
-from collections import defaultdict
+import time
+from collections import OrderedDict, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -21,6 +23,16 @@ _INDEX_PATH = Path(__file__).resolve().parent / "data" / "chennai_mtc_index.json
 
 _load_lock = threading.Lock()
 _INDEX: Optional["_GTFSIndex"] = None
+
+_CACHE_TTL_SEC = 120.0
+_CACHE_MAX_ENTRIES = 1024
+_bus_cache_lock = threading.Lock()
+_BUS_ROUTE_CACHE: OrderedDict[tuple, tuple[float, list[dict]]] = OrderedDict()
+
+
+def clear_gtfs_cache() -> None:
+    with _bus_cache_lock:
+        _BUS_ROUTE_CACHE.clear()
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -48,6 +60,14 @@ def _format_hhmm(minutes_from_midnight: int) -> str:
     return f"{hour12}:{minute:02d} {suffix}"
 
 
+def _compute_headway(sorted_times: tuple[int, ...]) -> int:
+    if len(sorted_times) < 2:
+        return 20
+    diffs = [b - a for a, b in zip(sorted_times, sorted_times[1:]) if 1 <= (b - a) <= 120]
+    headway_min = int(round(sum(diffs) / len(diffs))) if diffs else 20
+    return max(5, min(60, headway_min))
+
+
 class _GTFSIndex:
     """Immutable in-memory spatial and schedule index for Chennai MTC buses."""
 
@@ -71,6 +91,9 @@ class _GTFSIndex:
         stop_patterns: dict[str, list[tuple[int, int]]] = defaultdict(list)
         # pattern_idx -> {stop_id: first_pos}
         pattern_pos: list[dict[str, int]] = []
+        # pattern_idx -> tuple[7] of (sorted_start_mins_tuple, headway_min)
+        pattern_schedules: list[tuple[tuple[tuple[int, ...], int], ...]] = []
+
         for idx, pat in enumerate(self.patterns):
             pos_map: dict[str, int] = {}
             for pos, sid in enumerate(pat["s"]):
@@ -79,8 +102,40 @@ class _GTFSIndex:
                     stop_patterns[sid].append((idx, pos))
             pattern_pos.append(pos_map)
 
+            t_map = pat.get("t", {})
+            memo_by_svcs: dict[tuple[str, ...], tuple[tuple[int, ...], int]] = {}
+            all_starts: Optional[tuple[tuple[int, ...], int]] = None
+            weekday_entries: list[tuple[tuple[int, ...], int]] = []
+
+            for wday in range(7):
+                active_svcs = tuple(
+                    svc_id
+                    for svc_id in t_map
+                    if not (
+                        (days := self.calendar.get(svc_id))
+                        and len(days) == 7
+                        and days[wday] == 0
+                    )
+                )
+                if active_svcs:
+                    cached = memo_by_svcs.get(active_svcs)
+                    if cached is None:
+                        merged = sorted({m for svc in active_svcs for m in t_map[svc]})
+                        tup = tuple(merged)
+                        cached = (tup, _compute_headway(tup))
+                        memo_by_svcs[active_svcs] = cached
+                    weekday_entries.append(cached)
+                else:
+                    if all_starts is None:
+                        merged = sorted({m for starts in t_map.values() for m in starts})
+                        tup = tuple(merged)
+                        all_starts = (tup, _compute_headway(tup))
+                    weekday_entries.append(all_starts)
+            pattern_schedules.append(tuple(weekday_entries))
+
         self.stop_patterns = {k: tuple(v) for k, v in stop_patterns.items()}
         self.pattern_pos = tuple(pattern_pos)
+        self.pattern_schedules = tuple(pattern_schedules)
 
     def nearby_stops(self, lat: float, lon: float, radius_km: float = 1.5, limit: int = 16) -> list[tuple[str, float]]:
         cell_lat = int(math.floor(lat / _GRID_CELL_DEG))
@@ -119,42 +174,42 @@ def _active_departures_for_stop(
     pattern: dict,
     stop_offset_min: int,
     now_ist: datetime,
+    pat_idx: Optional[int] = None,
 ) -> tuple[Optional[str], Optional[int], int]:
-    """Return (next_departure_str, wait_min, headway_min) in IST."""
+    """Return (next_departure_str, wait_min, headway_min) in IST using O(log N) bisect."""
     weekday_idx = now_ist.weekday()  # Mon=0 .. Sun=6
     now_min = now_ist.hour * 60 + now_ist.minute
 
-    departures: list[int] = []
-    for svc_id, trip_starts in pattern.get("t", {}).items():
-        days = index.calendar.get(svc_id)
-        if days and len(days) == 7 and days[weekday_idx] == 0:
-            continue
-        for start_min in trip_starts:
-            departures.append(start_min + stop_offset_min)
+    if pat_idx is not None and pat_idx < len(index.pattern_schedules):
+        sorted_starts, headway_min = index.pattern_schedules[pat_idx][weekday_idx]
+    else:
+        t_map = pattern.get("t", {})
+        starts = [
+            m
+            for svc_id, trip_starts in t_map.items()
+            if not (
+                (days := index.calendar.get(svc_id))
+                and len(days) == 7
+                and days[weekday_idx] == 0
+            )
+            for m in trip_starts
+        ]
+        if not starts:
+            starts = [m for trip_starts in t_map.values() for m in trip_starts]
+        sorted_starts = tuple(sorted(set(starts)))
+        headway_min = _compute_headway(sorted_starts)
 
-    if not departures:
-        # Fallback: include all services if weekday-specific had none
-        for trip_starts in pattern.get("t", {}).values():
-            for start_min in trip_starts:
-                departures.append(start_min + stop_offset_min)
-
-    if not departures:
+    if not sorted_starts:
         return None, None, 15
 
-    departures = sorted(set(departures))
-
-    # Estimate typical headway near current time (or overall median spacing)
-    diffs = [b - a for a, b in zip(departures, departures[1:]) if 1 <= (b - a) <= 120]
-    headway_min = int(round(sum(diffs) / len(diffs))) if diffs else 20
-    headway_min = max(5, min(60, headway_min))
-
-    pos = bisect.bisect_left(departures, now_min)
-    if pos < len(departures):
-        dep_min = departures[pos]
+    target_start = now_min - stop_offset_min
+    pos = bisect.bisect_left(sorted_starts, target_start)
+    if pos < len(sorted_starts):
+        dep_min = sorted_starts[pos] + stop_offset_min
         wait_min = dep_min - now_min
     else:
         # Next service tomorrow morning
-        dep_min = departures[0]
+        dep_min = sorted_starts[0] + stop_offset_min
         wait_min = (24 * 60 - now_min) + dep_min
 
     return _format_hhmm(dep_min), wait_min, headway_min
@@ -191,6 +246,70 @@ def _build_stop_sequence(
     return stops_out, max(0.5, round(route_dist_km, 2))
 
 
+def _walk_min(walk_km: float) -> int:
+    if walk_km < 0.05:
+        return 0
+    return max(1, round(walk_km * 12.0))
+
+
+def find_next_upcoming_bus_at_stop(
+    from_lat: Optional[float],
+    from_lon: Optional[float],
+    now_ist: Optional[datetime] = None,
+    radius_km: float = 1.5,
+) -> Optional[dict]:
+    """Find the soonest upcoming MTC bus departing from a stop within radius_km."""
+    if from_lat is None or from_lon is None or not _in_chennai_coverage(from_lat, from_lon):
+        return None
+    index = _get_index()
+    if index is None:
+        return None
+
+    ref_now = now_ist or datetime.now(_IST)
+    nearby = index.nearby_stops(from_lat, from_lon, radius_km=radius_km, limit=10)
+    if not nearby:
+        return None
+
+    best_score: Optional[float] = None
+    best_summary: Optional[dict] = None
+
+    for sid, walk_km in nearby:
+        walk_m = _walk_min(walk_km)
+        stop_name = index.stops[sid][0]
+        for pat_idx, start_pos in index.stop_patterns.get(sid, ()):
+            pat = index.patterns[pat_idx]
+            sids = pat["s"]
+            if start_pos >= len(sids) - 1:
+                continue  # Terminal alighting stop only
+            next_dep, wait_min, headway_min = _active_departures_for_stop(
+                index, pat, int(pat["o"][start_pos]), ref_now, pat_idx=pat_idx
+            )
+            if next_dep is None:
+                continue
+            eff_wait = wait_min if wait_min is not None else headway_min
+            score = walk_m + eff_wait
+            if best_score is not None and score >= best_score:
+                continue
+            terminus_name = index.stops[sids[-1]][0]
+            best_score = score
+            best_summary = {
+                "route_number": pat["n"],
+                "route_name": pat["l"] or f"{stop_name} - {terminus_name}",
+                "from_stop": stop_name,
+                "to_stop": terminus_name,
+                "walk_from_km": round(walk_km, 2),
+                "walk_from_min": walk_m,
+                "next_departure": next_dep,
+                "wait_min": eff_wait,
+                "headway_min": headway_min,
+                "ride_min": None,
+                "fare": None,
+                "stop_count": max(0, len(sids) - start_pos),
+            }
+
+    return best_summary
+
+
 def find_chennai_bus_routes(
     from_lat: Optional[float],
     from_lon: Optional[float],
@@ -212,6 +331,25 @@ def find_chennai_bus_routes(
         return []
 
     ref_now = now_ist or datetime.now(_IST)
+    bucket_5m = (ref_now.hour * 60 + ref_now.minute) // 5
+    cache_key = (
+        round(from_lat, 3),
+        round(from_lon, 3),
+        round(to_lat, 3),
+        round(to_lon, 3),
+        ref_now.weekday(),
+        bucket_5m,
+        max_results,
+    )
+    now_mono = time.monotonic()
+    with _bus_cache_lock:
+        hit = _BUS_ROUTE_CACHE.get(cache_key)
+        if hit is not None:
+            exp, stored = hit
+            if now_mono < exp:
+                _BUS_ROUTE_CACHE.move_to_end(cache_key)
+                return copy.deepcopy(stored)
+            del _BUS_ROUTE_CACHE[cache_key]
 
     board_stops = index.nearby_stops(from_lat, from_lon, radius_km=1.4, limit=14)
     if not board_stops:
@@ -224,7 +362,6 @@ def find_chennai_bus_routes(
     if not board_stops or not alight_stops:
         return []
 
-    alight_dist_map = dict(alight_stops)
     bus_slabs = CITY_TRANSIT_PROFILES["chennai"]["bus"]["slabs"]
 
     # Track best match per route_short_name so variants don't crowd the list
@@ -253,10 +390,10 @@ def find_chennai_bus_routes(
 
             walk_min = (walk_from_km + best_alight_walk) * 12.0  # ~5 km/h walk
             next_dep, wait_min, headway_min = _active_departures_for_stop(
-                index, pat, int(pat["o"][start_pos]), ref_now
+                index, pat, int(pat["o"][start_pos]), ref_now, pat_idx=pat_idx
             )
-            effective_wait = min(wait_min if wait_min is not None else headway_min, 45)
-            score = ride_min + walk_min + effective_wait * 0.6
+            effective_wait = wait_min if wait_min is not None else headway_min
+            score = ride_min + walk_min + effective_wait
 
             short_name = pat["n"]
             existing = best_by_route.get(short_name)
@@ -289,10 +426,18 @@ def find_chennai_bus_routes(
 
     if best_by_route:
         ranked = sorted(best_by_route.values(), key=lambda x: x[0])
-        return [item[1] for item in ranked[:max_results]]
+        result = [item[1] for item in ranked[:max_results]]
+    else:
+        # 1-transfer fallback when no single direct MTC bus links the stops
+        result = _find_one_transfer_route(index, board_stops[:6], alight_stops[:6], bus_slabs, ref_now)
 
-    # 1-transfer fallback when no single direct MTC bus links the stops
-    return _find_one_transfer_route(index, board_stops[:6], alight_stops[:6], bus_slabs, ref_now)
+    with _bus_cache_lock:
+        _BUS_ROUTE_CACHE[cache_key] = (time.monotonic() + _CACHE_TTL_SEC, copy.deepcopy(result))
+        _BUS_ROUTE_CACHE.move_to_end(cache_key)
+        while len(_BUS_ROUTE_CACHE) > _CACHE_MAX_ENTRIES:
+            _BUS_ROUTE_CACHE.popitem(last=False)
+
+    return result
 
 
 def _find_one_transfer_route(
@@ -331,7 +476,11 @@ def _find_one_transfer_route(
 
                 ride1 = max(2, int(pat1["o"][mid1_pos] - pat1["o"][start_pos]))
                 ride2 = max(2, int(pat2["o"][end_pos] - pat2["o"][mid2_pos]))
-                total_score = ride1 + ride2 + 8 + (walk1 + walk2) * 12.0
+                next_dep, wait_min, headway_min = _active_departures_for_stop(
+                    index, pat1, int(pat1["o"][start_pos]), ref_now, pat_idx=pat1_idx
+                )
+                effective_wait = wait_min if wait_min is not None else headway_min
+                total_score = ride1 + ride2 + 8 + (walk1 + walk2) * 12.0 + effective_wait
                 if best_transfer is not None and best_transfer[0] <= total_score:
                     continue
 
@@ -343,9 +492,6 @@ def _find_one_transfer_route(
                     st["offset_min"] += leg2_base
                 combined_stops = stops1 + stops2[1:]
 
-                next_dep, wait_min, headway_min = _active_departures_for_stop(
-                    index, pat1, int(pat1["o"][start_pos]), ref_now
-                )
                 fare = _slab_fare(dist1, bus_slabs) + _slab_fare(dist2, bus_slabs)
                 transfer_name = index.stops[t_sid][0]
                 board_name = index.stops[b_sid][0]

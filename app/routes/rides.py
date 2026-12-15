@@ -6,11 +6,12 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import APIRouter, HTTPException, Request, BackgroundTasks
 from app.http_client import managed_http_client
-from app.models.schemas import RideOption, RouteRequest, SearchRequest
+from app.models.schemas import RideOption, RouteRequest, SearchRequest, TransitSummary
 from app.database import supabase_headers, rest
 from app.routes.route import get_route
 from app.transit_data import estimate_transit_option
-from app.chennai_gtfs import find_chennai_bus_routes
+from app.chennai_gtfs import _in_chennai_coverage, find_chennai_bus_routes
+from app.chennai_metro import compute_chennai_transit_summary
 
 router = APIRouter(prefix="/rides", tags=["rides"])
 
@@ -134,6 +135,7 @@ def compute_ride_options(
     is_interstate: bool = False,
     now_ist: Optional[datetime] = None,
     bus_routes: Optional[list[dict]] = None,
+    transit_summary: Optional[TransitSummary] = None,
 ) -> list[RideOption]:
     if not payload.from_location or not payload.to_location:
         raise HTTPException(status_code=400, detail="Both locations required")
@@ -152,8 +154,21 @@ def compute_ride_options(
         distance = 10.0
 
     multiplier, time_note, is_night = _ist_time_factor(now_ist)
+    has_coords = (
+        payload.from_lat is not None
+        and payload.from_lon is not None
+        and payload.to_lat is not None
+        and payload.to_lon is not None
+    )
+    in_chennai = bool(
+        not is_interstate
+        and has_coords
+        and _in_chennai_coverage(payload.from_lat, payload.from_lon)  # type: ignore[arg-type]
+        and _in_chennai_coverage(payload.to_lat, payload.to_lon)      # type: ignore[arg-type]
+    )
+
     matched_bus_routes = bus_routes
-    if matched_bus_routes is None and not is_interstate:
+    if matched_bus_routes is None and in_chennai:
         matched_bus_routes = find_chennai_bus_routes(
             from_lat=payload.from_lat,
             from_lon=payload.from_lon,
@@ -161,6 +176,22 @@ def compute_ride_options(
             to_lon=payload.to_lon,
             now_ist=now_ist,
         )
+
+    cmrl_summary = transit_summary
+    if cmrl_summary is None and in_chennai and distance > 0:
+        cmrl_summary = compute_chennai_transit_summary(
+            from_lat=payload.from_lat,
+            from_lon=payload.from_lon,
+            to_lat=payload.to_lat,
+            to_lon=payload.to_lon,
+            from_name=payload.from_location,
+            to_name=payload.to_location,
+            distance_km=distance,
+            is_interstate=is_interstate,
+            now_ist=now_ist,
+            bus_routes=matched_bus_routes,
+        )
+
     results: list[RideOption] = []
 
     for ride in RIDE_CATALOG:
@@ -191,6 +222,23 @@ def compute_ride_options(
                 eta_min = max(2, int(top_bus["ride_min"]) + min(int(top_bus["wait_min"]), int(top_bus["headway_min"])))
                 fare_amt = float(top_bus["fare"])
                 fare_note = _format_bus_gtfs_note(top_bus)
+            elif ride["service"] == "Metro" and cmrl_summary is not None and cmrl_summary.in_chennai_coverage:
+                m_only = cmrl_summary.metro_only
+                orig_st = cmrl_summary.nearest_metro_origin
+                if m_only.available and m_only.total_eta_min is not None and m_only.fare is not None:
+                    eta_min = max(2, int(m_only.total_eta_min))
+                    fare_amt = max(10.0, float(m_only.fare))
+                    dep_part = (
+                        f" · Next {orig_st.next_departure}"
+                        if orig_st and orig_st.next_departure
+                        else ""
+                    )
+                    fare_note = f"{m_only.summary}{dep_part}"
+                elif orig_st is not None:
+                    fare_note = (
+                        f"CMRL Metro · Nearest: {orig_st.name} ({orig_st.walk_km:.1f} km)"
+                        + (f" · {m_only.unavailable_reason}" if m_only.unavailable_reason else "")
+                    )
 
             results.append(
                 RideOption(

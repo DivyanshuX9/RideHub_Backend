@@ -92,6 +92,17 @@ query TripSearch($input: TripSearchInput!, $includePolyline: Boolean!) {
       redirectUrl
       redirectLabel
     }
+    transitSummary {
+      inChennaiCoverage
+      fastestPublicMode
+      nearestMetroOrigin { stationId name lines walkKm walkMin nextDeparture waitMin headwayMin isInterchange }
+      nearestMetroDest { stationId name lines walkKm walkMin nextDeparture waitMin headwayMin isInterchange }
+      metroCorridorStations { stationId name lines lat lon isInterchange }
+      upcomingBus { routeNumber routeName fromStop toStop walkFromKm walkFromMin nextDeparture waitMin headwayMin }
+      busOnly { mode label available totalEtaMin walkMin waitMin rideMin transferMin fare summary unavailableReason }
+      metroOnly { mode label available totalEtaMin walkMin waitMin rideMin transferMin fare summary unavailableReason }
+      busPlusMetro { mode label available totalEtaMin walkMin waitMin rideMin transferMin fare summary feederBusRoute transferStation unavailableReason }
+    }
   }
 }
 """
@@ -185,6 +196,10 @@ def test_graphql_trip_search_with_and_without_polyline():
         assert data["route"]["distanceKm"] == 18.5
         assert len(data["route"]["polyline"]) == 4
         assert len(data["rides"]) == 9
+        assert data["transitSummary"] is not None
+        assert data["transitSummary"]["inChennaiCoverage"] is True
+        assert data["transitSummary"]["metroOnly"]["available"] is True
+        assert len(data["transitSummary"]["metroCorridorStations"]) == 41
         for ride in data["rides"]:
             assert ride["operator"]
             assert ride["isEstimate"] is True
@@ -198,8 +213,10 @@ def test_graphql_trip_search_with_and_without_polyline():
         assert res_without.errors is None
         assert "polyline" not in res_without.data["tripSearch"]["route"]
         assert len(res_without.data["tripSearch"]["rides"]) == 9
+        assert res_without.data["tripSearch"]["transitSummary"] is not None
+        assert res_without.data["tripSearch"]["transitSummary"]["metroOnly"]["available"] is True
 
-    print("[PASS] GraphQL tripSearch returns combined route + rides and respects @include(if: $includePolyline)", flush=True)
+    print("[PASS] GraphQL tripSearch returns combined route + rides + transitSummary and respects @include(if: $includePolyline)", flush=True)
 
 
 def test_graphql_bookings_auth_and_idor():
