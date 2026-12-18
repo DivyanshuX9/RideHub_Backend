@@ -138,6 +138,77 @@ async def test_legacy_two_part_token_rejected():
     print("[PASS] Legacy 2-part token rejected; Bearer /auth/me verified", flush=True)
 
 
+async def test_auth_me_empty_bearer_and_oauth_open_redirect_defense():
+    print("\n--- [R1] Empty Bearer fallback, /auth/me username hydration & OAuth open-redirect defense ---", flush=True)
+    _clear_all_caches_and_cooldowns()
+    from app.routes import bookings as bookings_mod
+
+    uid = "usr_cookie_hydrate"
+    valid_token = auth_mod._make_token(uid)
+    assert bookings_mod._resolve_user(None, "Bearer   ", cookie_token=valid_token) == uid
+
+    def handler(method, url, params, headers, json_body, data):
+        if "/rest/v1/users" in url and method == "GET":
+            return FakeResponse(200, [{"id": uid, "username": "alice_hydrated"}])
+        if "oauth2.googleapis.com/token" in url:
+            return FakeResponse(200, {"access_token": "google_access_tok"})
+        if "googleapis.com/oauth2/v2/userinfo" in url:
+            return FakeResponse(200, {"email": "Hydrated@Example.com", "verified_email": True})
+        if "/rest/v1/users" in url and method == "POST":
+            return FakeResponse(201, [{"id": "usr_oauth_2", "username": json_body["username"]}])
+        return FakeResponse(404)
+
+    async with make_asgi_client() as client:
+        with patch("httpx.AsyncClient", lambda *a, **kw: MockAsyncClient(handler)):
+            r_me = await client.get(
+                "/auth/me",
+                headers={"Authorization": "Bearer   "},
+                cookies={"session_token": valid_token},
+            )
+            assert r_me.status_code == 200, f"Expected 200 on empty Bearer + cookie, got {r_me.text}"
+            me_data = r_me.json()
+            assert me_data["id"] == uid
+            assert me_data["username"] == "alice_hydrated"
+            assert me_data["authenticated"] is True
+            assert me_data["session_token"] == valid_token
+
+        with patch.object(auth_mod, "GOOGLE_CLIENT_ID", ""), \
+             patch.object(auth_mod, "GOOGLE_CLIENT_SECRET", ""):
+            r_unconf = await client.get(
+                "/auth/google",
+                params={"next_origin": "https://evil-attacker.example"},
+                follow_redirects=False,
+            )
+            assert r_unconf.status_code in (302, 307)
+            assert "evil-attacker.example" not in r_unconf.headers["location"]
+            assert r_unconf.headers["location"].endswith("/login?error=google_not_configured")
+
+        with patch.object(auth_mod, "GOOGLE_CLIENT_ID", "test_cid"), \
+             patch.object(auth_mod, "GOOGLE_CLIENT_SECRET", "test_csec"), \
+             patch("httpx.AsyncClient", lambda *a, **kw: MockAsyncClient(handler)):
+            preview_origin = "https://ride-hub-git-fix-auth.vercel.app"
+            r_preview = await client.get(
+                "/auth/google",
+                params={"next_origin": preview_origin},
+                follow_redirects=False,
+            )
+            assert r_preview.status_code in (302, 307)
+            state_preview = parse_qs(urlparse(r_preview.headers["location"]).query)["state"][0]
+            assert auth_mod._extract_oauth_state_origin(state_preview) == preview_origin
+
+            r_evil = await client.get(
+                "/auth/google",
+                params={"next_origin": "https://evil-ride-hub.vercel.app"},
+                follow_redirects=False,
+            )
+            assert r_evil.status_code in (302, 307)
+            state_evil = parse_qs(urlparse(r_evil.headers["location"]).query)["state"][0]
+            extracted_evil = auth_mod._extract_oauth_state_origin(state_evil)
+            assert extracted_evil != "https://evil-ride-hub.vercel.app"
+
+    print("[PASS] Empty Bearer fallback, /auth/me hydration & OAuth open-redirect defense verified", flush=True)
+
+
 async def test_signup_validation_rejects_bad_inputs():
     print("\n--- [R1] POST /auth/signup input validation ---", flush=True)
     _clear_all_caches_and_cooldowns()
@@ -839,6 +910,7 @@ async def test_route_cache_skips_haversine_and_computes_interstate_per_request()
 
 async def run_all_async():
     await test_legacy_two_part_token_rejected()
+    await test_auth_me_empty_bearer_and_oauth_open_redirect_defense()
     await test_signup_validation_rejects_bad_inputs()
     await test_oauth_exchange_single_use_and_replay_protection()
     await test_guest_booking_rejected_and_cancel_idor()
