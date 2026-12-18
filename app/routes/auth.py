@@ -148,7 +148,12 @@ async def _supabase_request(method: str, path: str, params: dict | None = None, 
                 headers=supabase_headers(),
             )
             raw = res.text
-            data = res.json() if raw and res.status_code in (200, 201) else None
+            data = None
+            if raw and res.status_code in (200, 201):
+                try:
+                    data = res.json()
+                except ValueError:
+                    data = None
             return res.status_code, data
         except httpx.RequestError:
             raise HTTPException(status_code=503, detail="Database connection unavailable")
@@ -345,6 +350,8 @@ async def signup(request: Request, response: Response, body: SignupRequest):
         "users",
         body={"username": body.username, "password_hash": _hash_password(body.password)},
     )
+    if status == 409:
+        raise HTTPException(status_code=409, detail="Username already taken")
     if status not in (200, 201) or not created:
         raise HTTPException(status_code=500, detail="Failed to create user")
     user = created[0]
