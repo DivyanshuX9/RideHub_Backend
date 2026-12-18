@@ -94,6 +94,17 @@ def _resolve_trusted_frontend(next_origin: str | None) -> str:
     return _normalize_origin(FRONTEND_URL) or FRONTEND_URL.strip().rstrip("/")
 
 
+def _effective_backend_url(request: Request) -> str:
+    if (
+        os.getenv("VERCEL", "").strip() != "1"
+        and os.getenv("RENDER", "").strip() != "1"
+        and (request.url.hostname or "").lower() == "localhost"
+        and request.url.port == 8000
+    ):
+        return "http://localhost:8000"
+    return BACKEND_URL.strip().rstrip("/")
+
+
 IS_SECURE_COOKIE = BACKEND_URL.startswith("https")
 _COOKIE_SAMESITE = (
     "none"
@@ -479,9 +490,10 @@ async def google_login(request: Request, next_origin: str | None = None):
         return RedirectResponse(f"{trusted_frontend}/login?error=google_not_configured")
 
     state = _make_oauth_state(trusted_frontend) if next_origin is not None else _make_oauth_state()
+    effective_backend = _effective_backend_url(request)
     params = urlencode({
         "client_id": client_id,
-        "redirect_uri": f"{BACKEND_URL}/auth/google/callback",
+        "redirect_uri": f"{effective_backend}/auth/google/callback",
         "response_type": "code",
         "scope": "openid email profile",
         "access_type": "offline",
@@ -491,7 +503,12 @@ async def google_login(request: Request, next_origin: str | None = None):
 
 
 @router.get("/google/callback")
-async def google_callback(code: str | None = None, error: str | None = None, state: str | None = None):
+async def google_callback(
+    request: Request,
+    code: str | None = None,
+    error: str | None = None,
+    state: str | None = None,
+):
     frontend_origin = _extract_oauth_state_origin(state) or (_normalize_origin(FRONTEND_URL) or FRONTEND_URL)
 
     if error:
@@ -508,6 +525,8 @@ async def google_callback(code: str | None = None, error: str | None = None, sta
     if not client_id or not client_secret:
         return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
 
+    effective_backend = _effective_backend_url(request)
+
     try:
         async with managed_http_client(timeout=10.0, httpx_module=httpx) as client:
             token_res = await client.post(
@@ -516,7 +535,7 @@ async def google_callback(code: str | None = None, error: str | None = None, sta
                     "code": code,
                     "client_id": client_id,
                     "client_secret": client_secret,
-                    "redirect_uri": f"{BACKEND_URL}/auth/google/callback",
+                    "redirect_uri": f"{effective_backend}/auth/google/callback",
                     "grant_type": "authorization_code",
                 },
             )
