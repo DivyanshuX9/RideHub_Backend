@@ -426,7 +426,8 @@ async def google_callback(code: str = None, error: str = None, state: str = None
             if not token_res.is_success:
                 return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
-            access_token = token_res.json().get("access_token")
+            token_data = token_res.json()
+            access_token = token_data.get("access_token") if isinstance(token_data, dict) else None
             if not access_token:
                 return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
@@ -438,6 +439,8 @@ async def google_callback(code: str = None, error: str = None, state: str = None
                 return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
 
             guser = user_res.json()
+            if not isinstance(guser, dict):
+                return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
             email = guser.get("email", "")
             if not email or guser.get("verified_email") is not True:
                 return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
@@ -460,9 +463,19 @@ async def google_callback(code: str = None, error: str = None, state: str = None
                     "users",
                     body={"username": username, "password_hash": _hash_password(secrets.token_hex(24))},
                 )
-                if status not in (200, 201) or not created:
+                if status == 409:
+                    status, rows = await _supabase_request(
+                        "GET",
+                        "users",
+                        params={"username": f"eq.{username}", "select": "id,username"},
+                    )
+                    if status != 200 or not rows:
+                        return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+                    user = rows[0]
+                elif status not in (200, 201) or not created:
                     return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
-                user = created[0]
+                else:
+                    user = created[0]
 
             oauth_code = _make_oauth_code(str(user["id"]), max_age=60)
             query = urlencode({"oauth_code": oauth_code})
