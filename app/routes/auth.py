@@ -105,6 +105,29 @@ def _effective_backend_url(request: Request) -> str:
     return BACKEND_URL.strip().rstrip("/")
 
 
+def _cookie_settings(request: Request) -> tuple[bool, str]:
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    is_https = (
+        request.url.scheme.lower() == "https"
+        or forwarded_proto == "https"
+        or (
+            BACKEND_URL.strip().lower().startswith("https")
+            and (os.getenv("VERCEL", "").strip() == "1" or os.getenv("RENDER", "").strip() == "1")
+        )
+    )
+    if not is_https:
+        return False, "lax"
+
+    backend_origin = _normalize_origin(_effective_backend_url(request))
+    req_origin = _normalize_origin(request.headers.get("origin"))
+    if req_origin:
+        samesite = "none" if req_origin != backend_origin else "lax"
+    else:
+        frontend_origin = _normalize_origin(FRONTEND_URL)
+        samesite = "none" if (frontend_origin and frontend_origin != backend_origin) else "lax"
+    return True, samesite
+
+
 IS_SECURE_COOKIE = BACKEND_URL.startswith("https")
 _COOKIE_SAMESITE = (
     "none"
@@ -392,14 +415,18 @@ def verify_token(token: str) -> str:
     return user_id
 
 
-def _set_session_cookie(response: Response, token: str) -> None:
+def _set_session_cookie(response: Response, token: str, request: Request | None = None) -> None:
+    if request is not None:
+        secure, samesite = _cookie_settings(request)
+    else:
+        secure, samesite = IS_SECURE_COOKIE, _COOKIE_SAMESITE
     response.set_cookie(
         key="session_token",
         value=token,
         max_age=30 * 86400,
         httponly=True,
-        secure=IS_SECURE_COOKIE,
-        samesite=_COOKIE_SAMESITE,
+        secure=secure,
+        samesite=samesite,
         path="/",
     )
 
@@ -458,7 +485,7 @@ async def signup(request: Request, response: Response, body: SignupRequest):
     user = created[0]
     uid = str(user["id"])
     token = _make_token(uid)
-    _set_session_cookie(response, token)
+    _set_session_cookie(response, token, request)
     return {"id": uid, "username": user["username"], "session_token": token}
 
 
@@ -476,7 +503,7 @@ async def login(request: Request, response: Response, body: AuthRequest):
         raise HTTPException(status_code=401, detail="Invalid username or password")
     uid = str(rows[0]["id"])
     token = _make_token(uid)
-    _set_session_cookie(response, token)
+    _set_session_cookie(response, token, request)
     return {"id": uid, "username": rows[0]["username"], "session_token": token}
 
 
@@ -617,17 +644,18 @@ async def exchange_oauth_code(request: Request, response: Response, body: Exchan
     user = rows[0]
     uid = str(user["id"])
     token = _make_token(uid)
-    _set_session_cookie(response, token)
+    _set_session_cookie(response, token, request)
     return {"id": uid, "username": user["username"], "session_token": token}
 
 
 @router.post("/logout")
-async def logout(response: Response):
+async def logout(request: Request, response: Response):
+    secure, samesite = _cookie_settings(request)
     response.delete_cookie(
         key="session_token",
         path="/",
-        samesite=_COOKIE_SAMESITE,
-        secure=IS_SECURE_COOKIE,
+        samesite=samesite,
+        secure=secure,
     )
     return {"authenticated": False}
 
