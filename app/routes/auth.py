@@ -339,8 +339,8 @@ def _make_oauth_code(user_id: str, max_age: int = 60) -> str:
 def _verify_oauth_code(code: str) -> tuple[str, float, str]:
     if not code or not code.strip():
         raise HTTPException(status_code=401, detail="Missing OAuth code")
-    parts = code.strip().split(".")
-    if len(parts) != 4:
+    parts = code.strip().rsplit(".", 3)
+    if len(parts) != 4 or any(not p for p in parts):
         raise HTTPException(status_code=401, detail="Invalid OAuth code format")
     user_id, exp_str, nonce, sig = parts
     try:
@@ -454,6 +454,13 @@ class SignupRequest(BaseModel):
 class AuthRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=50)
     password: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def strip_username(cls, v: object) -> object:
+        if isinstance(v, str):
+            return v.strip()
+        return v
 
 
 class ExchangeRequest(BaseModel):
