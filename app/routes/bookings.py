@@ -18,8 +18,10 @@ def _resolve_user(
     """Extract and cryptographically authenticate the caller's user ID."""
     token = None
     if authorization and authorization.startswith("Bearer "):
-        token = authorization.split("Bearer ", 1)[1].strip()
-    elif cookie_token and cookie_token.strip():
+        candidate = authorization.split("Bearer ", 1)[1].strip()
+        if candidate:
+            token = candidate
+    if not token and cookie_token and cookie_token.strip():
         token = cookie_token.strip()
 
     if token:

@@ -664,10 +664,40 @@ async def logout(request: Request, response: Response):
 async def get_current_user(request: Request, authorization: str | None = Header(default=None)):
     token = None
     if authorization and authorization.startswith("Bearer "):
-        token = authorization.split("Bearer ", 1)[1].strip()
-    elif "session_token" in request.cookies:
-        token = request.cookies.get("session_token")
+        candidate = authorization.split("Bearer ", 1)[1].strip()
+        if candidate:
+            token = candidate
+    if not token and "session_token" in request.cookies:
+        cookie_val = (request.cookies.get("session_token") or "").strip()
+        if cookie_val:
+            token = cookie_val
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
     user_id = verify_token(token)
-    return {"id": user_id, "authenticated": True}
+
+    try:
+        async with managed_http_client(timeout=2.0, httpx_module=httpx) as client:
+            res = await client.get(
+                rest("users"),
+                params={"id": f"eq.{user_id}", "select": "id,username"},
+                headers=supabase_headers(),
+            )
+        if res.status_code == 200 and res.text:
+            rows = res.json()
+            if isinstance(rows, list):
+                if len(rows) == 0:
+                    raise HTTPException(status_code=401, detail="User not found")
+                row = rows[0]
+                if isinstance(row, dict) and row.get("username"):
+                    return {
+                        "id": user_id,
+                        "username": row["username"],
+                        "authenticated": True,
+                        "session_token": token,
+                    }
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    return {"id": user_id, "authenticated": True, "session_token": token}
