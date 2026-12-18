@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import hmac
 import os
@@ -33,9 +34,64 @@ def get_session_secret() -> str:
 SESSION_SECRET = get_session_secret()
 
 
+_VERCEL_PREVIEW_RE = re.compile(r"^https://ride-hub(-[a-z0-9-]+)?\.vercel\.app$")
+
+
 def _extract_origin(url: str) -> tuple[str, str]:
     parsed = urlparse(url)
     return parsed.scheme.lower(), parsed.netloc.lower()
+
+
+def _normalize_origin(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip().rstrip("/")
+    if not s:
+        return None
+    parsed = urlparse(s)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    return f"{scheme}://{parsed.netloc.lower()}"
+
+
+def _is_prod_env() -> bool:
+    return (
+        os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+        or os.getenv("VERCEL", "").strip() == "1"
+        or os.getenv("RENDER", "").strip() == "1"
+    )
+
+
+def _is_trusted_frontend_origin(origin: str | None) -> bool:
+    norm = _normalize_origin(origin)
+    if not norm:
+        return False
+    frontend_norm = _normalize_origin(FRONTEND_URL)
+    if frontend_norm and norm == frontend_norm:
+        return True
+    allowed_env = os.getenv("ALLOWED_ORIGINS", "")
+    allowed_set = {
+        o for o in (_normalize_origin(item) for item in allowed_env.split(",")) if o
+    }
+    if norm in allowed_set:
+        return True
+    if _VERCEL_PREVIEW_RE.match(norm):
+        return True
+    if not _is_prod_env() and norm in ("http://localhost:3000", "http://127.0.0.1:3000"):
+        return True
+    return False
+
+
+def _resolve_trusted_frontend(next_origin: str | None) -> str:
+    norm = _normalize_origin(next_origin)
+    if norm and _is_trusted_frontend_origin(norm):
+        return norm
+    return _normalize_origin(FRONTEND_URL) or FRONTEND_URL.strip().rstrip("/")
 
 
 IS_SECURE_COOKIE = BACKEND_URL.startswith("https")
@@ -174,23 +230,38 @@ def _verify_password(password: str, stored: str) -> bool:
         return False
 
 
-def _make_oauth_state() -> str:
-    """Generate a signed CSRF state with timestamp."""
+def _make_oauth_state(frontend_origin: str | None = None) -> str:
+    """Generate a signed CSRF state with timestamp and optional base64url frontend origin."""
     secret = get_session_secret()
     ts = str(int(time.time()))
     nonce = secrets.token_hex(8)
+    if frontend_origin:
+        origin_b64 = base64.urlsafe_b64encode(frontend_origin.encode("utf-8")).decode("ascii").rstrip("=")
+        sig = hmac.new(
+            secret.encode(),
+            f"{ts}:{nonce}:{origin_b64}".encode(),
+            hashlib.sha256,
+        ).hexdigest()[:16]
+        return f"{ts}.{nonce}.{origin_b64}.{sig}"
     sig = hmac.new(secret.encode(), f"{ts}:{nonce}".encode(), hashlib.sha256).hexdigest()[:16]
     return f"{ts}.{nonce}.{sig}"
 
 
 def _verify_oauth_state(state: str | None) -> bool:
     """Verify that the OAuth state is authentic and not expired (15 minute validity)."""
-    if not state:
+    if not state or not isinstance(state, str):
         return False
     parts = state.split(".")
-    if len(parts) != 3:
+    if len(parts) == 3:
+        ts, nonce, sig = parts
+        signed_payload = f"{ts}:{nonce}"
+    elif len(parts) == 4:
+        ts, nonce, origin_b64, sig = parts
+        if not origin_b64:
+            return False
+        signed_payload = f"{ts}:{nonce}:{origin_b64}"
+    else:
         return False
-    ts, nonce, sig = parts
     try:
         created_at = int(ts)
         if time.time() - created_at > 900 or created_at > time.time() + 60:
@@ -198,8 +269,27 @@ def _verify_oauth_state(state: str | None) -> bool:
     except ValueError:
         return False
     secret = get_session_secret()
-    expected = hmac.new(secret.encode(), f"{ts}:{nonce}".encode(), hashlib.sha256).hexdigest()[:16]
+    expected = hmac.new(secret.encode(), signed_payload.encode(), hashlib.sha256).hexdigest()[:16]
     return hmac.compare_digest(expected, sig)
+
+
+def _extract_oauth_state_origin(state: str | None) -> str | None:
+    """Extract and re-validate frontend origin from a verified 4-part OAuth state."""
+    if not _verify_oauth_state(state):
+        return None
+    parts = state.split(".")
+    if len(parts) != 4:
+        return None
+    origin_b64 = parts[2]
+    try:
+        padded = origin_b64 + "=" * (-len(origin_b64) % 4)
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+    except Exception:
+        return None
+    norm = _normalize_origin(decoded)
+    if norm and _is_trusted_frontend_origin(norm):
+        return norm
+    return None
 
 
 def _make_oauth_code(user_id: str, max_age: int = 60) -> str:
@@ -380,14 +470,15 @@ async def login(request: Request, response: Response, body: AuthRequest):
 
 
 @router.get("/google")
-async def google_login(request: Request):
+async def google_login(request: Request, next_origin: str | None = None):
     await _check_rate_limit(request, "google", limit=20, window_seconds=60)
+    trusted_frontend = _resolve_trusted_frontend(next_origin)
     client_id = (GOOGLE_CLIENT_ID or "").strip()
     client_secret = (GOOGLE_CLIENT_SECRET or "").strip()
     if not client_id or not client_secret:
-        return RedirectResponse(f"{FRONTEND_URL}/login?error=google_not_configured")
+        return RedirectResponse(f"{trusted_frontend}/login?error=google_not_configured")
 
-    state = _make_oauth_state()
+    state = _make_oauth_state(trusted_frontend) if next_origin is not None else _make_oauth_state()
     params = urlencode({
         "client_id": client_id,
         "redirect_uri": f"{BACKEND_URL}/auth/google/callback",
@@ -400,18 +491,22 @@ async def google_login(request: Request):
 
 
 @router.get("/google/callback")
-async def google_callback(code: str = None, error: str = None, state: str = None):
+async def google_callback(code: str | None = None, error: str | None = None, state: str | None = None):
+    frontend_origin = _extract_oauth_state_origin(state) or (_normalize_origin(FRONTEND_URL) or FRONTEND_URL)
+
     if error:
-        return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_denied")
+        return RedirectResponse(f"{frontend_origin}/login?error=oauth_denied")
 
     if not code:
-        return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+        return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
 
     if not _verify_oauth_state(state):
-        return RedirectResponse(f"{FRONTEND_URL}/login?error=invalid_state")
+        return RedirectResponse(f"{frontend_origin}/login?error=invalid_state")
 
-    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
-        return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+    client_id = (GOOGLE_CLIENT_ID or "").strip()
+    client_secret = (GOOGLE_CLIENT_SECRET or "").strip()
+    if not client_id or not client_secret:
+        return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
 
     try:
         async with managed_http_client(timeout=10.0, httpx_module=httpx) as client:
@@ -419,33 +514,33 @@ async def google_callback(code: str = None, error: str = None, state: str = None
                 "https://oauth2.googleapis.com/token",
                 data={
                     "code": code,
-                    "client_id": GOOGLE_CLIENT_ID,
-                    "client_secret": GOOGLE_CLIENT_SECRET,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
                     "redirect_uri": f"{BACKEND_URL}/auth/google/callback",
                     "grant_type": "authorization_code",
                 },
             )
             if not token_res.is_success:
-                return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
 
             token_data = token_res.json()
             access_token = token_data.get("access_token") if isinstance(token_data, dict) else None
             if not access_token:
-                return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
 
             user_res = await client.get(
                 "https://www.googleapis.com/oauth2/v2/userinfo",
                 headers={"Authorization": f"Bearer {access_token}"},
             )
             if not user_res.is_success:
-                return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
 
             guser = user_res.json()
             if not isinstance(guser, dict):
-                return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
             email = guser.get("email", "")
             if not email or guser.get("verified_email") is not True:
-                return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
 
             username = _google_username_for_email(email)
 
@@ -455,7 +550,7 @@ async def google_callback(code: str = None, error: str = None, state: str = None
                 params={"username": f"eq.{username}", "select": "id,username"},
             )
             if status != 200:
-                return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
 
             if rows:
                 user = rows[0]
@@ -472,18 +567,18 @@ async def google_callback(code: str = None, error: str = None, state: str = None
                         params={"username": f"eq.{username}", "select": "id,username"},
                     )
                     if status != 200 or not rows:
-                        return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+                        return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
                     user = rows[0]
                 elif status not in (200, 201) or not created:
-                    return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+                    return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
                 else:
                     user = created[0]
 
             oauth_code = _make_oauth_code(str(user["id"]), max_age=60)
             query = urlencode({"oauth_code": oauth_code})
-            return RedirectResponse(f"{FRONTEND_URL}/login?{query}")
+            return RedirectResponse(f"{frontend_origin}/login?{query}")
     except Exception:
-        return RedirectResponse(f"{FRONTEND_URL}/login?error=oauth_failed")
+        return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
 
 
 @router.post("/exchange")
