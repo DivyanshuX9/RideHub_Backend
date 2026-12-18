@@ -382,12 +382,14 @@ async def login(request: Request, response: Response, body: AuthRequest):
 @router.get("/google")
 async def google_login(request: Request):
     await _check_rate_limit(request, "google", limit=20, window_seconds=60)
-    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
-        raise HTTPException(status_code=501, detail="Google OAuth not configured")
+    client_id = (GOOGLE_CLIENT_ID or "").strip()
+    client_secret = (GOOGLE_CLIENT_SECRET or "").strip()
+    if not client_id or not client_secret:
+        return RedirectResponse(f"{FRONTEND_URL}/login?error=google_not_configured")
 
     state = _make_oauth_state()
     params = urlencode({
-        "client_id": GOOGLE_CLIENT_ID,
+        "client_id": client_id,
         "redirect_uri": f"{BACKEND_URL}/auth/google/callback",
         "response_type": "code",
         "scope": "openid email profile",
