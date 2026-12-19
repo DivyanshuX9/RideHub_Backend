@@ -1,18 +1,23 @@
 from contextlib import asynccontextmanager
 import logging
+import math
 import os
 import sys
+from typing import Any
 from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
 from strawberry.fastapi import GraphQLRouter
 from app import chennai_gtfs, chennai_metro
 from app.http_client import close_http_client
-from app.routes import rides, bookings, route, auth, geocode, transit
+from app.routes import rides, bookings, route, auth, geocode, transit, profile
 from app.graphql_schema import schema, get_graphql_context
 
 logger = logging.getLogger(__name__)
@@ -51,6 +56,29 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="RideHub API", version="1.0.0", lifespan=lifespan)
 
+
+def _sanitize_validation_value(val: Any) -> Any:
+    if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+        return str(val)
+    if isinstance(val, dict):
+        return {k: _sanitize_validation_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_validation_value(v) for v in val]
+    if isinstance(val, BaseException):
+        return str(val)
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_request: Request, exc: RequestValidationError):
+    sanitized = _sanitize_validation_value(exc.errors())
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(sanitized)},
+    )
+
 _default_origins = "http://localhost:3000,https://ride-hub-rho.vercel.app"
 _origins_env = os.getenv("ALLOWED_ORIGINS", _default_origins)
 
@@ -81,6 +109,7 @@ app.include_router(bookings.router)
 app.include_router(auth.router)
 app.include_router(geocode.router)
 app.include_router(transit.router)
+app.include_router(profile.router)
 
 graphql_app = GraphQLRouter(schema, context_getter=get_graphql_context)
 app.include_router(graphql_app, prefix="/graphql")

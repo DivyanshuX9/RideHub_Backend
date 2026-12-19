@@ -1,5 +1,40 @@
-from pydantic import BaseModel, Field
+import math
+import re
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Optional
+
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff\u2060]")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _sanitize_text(value: str, field_name: str, min_len: int, max_len: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    cleaned = value.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    cleaned = _CONTROL_CHAR_RE.sub("", cleaned)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    if len(cleaned) < min_len:
+        raise ValueError(f"{field_name} must be at least {min_len} character(s)")
+    if len(cleaned) > max_len:
+        raise ValueError(f"{field_name} must be at most {max_len} characters")
+    return cleaned
+
+
+def _reject_bool_coord(value: object, field_name: str) -> object:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite number, not a boolean")
+    return value
+
+
+def _validate_finite_coord(value: float, field_name: str, min_val: float, max_val: float) -> float:
+    if isinstance(value, bool) or not math.isfinite(value):
+        raise ValueError(f"{field_name} must be a finite number")
+    if value < min_val or value > max_val:
+        raise ValueError(f"{field_name} must be between {min_val} and {max_val}")
+    return float(value)
 
 
 class RouteRequest(BaseModel):
@@ -147,3 +182,114 @@ class Booking(BaseModel):
     distance: float = Field(..., ge=0)
     duration: int = Field(..., ge=0)
     status: str = "scheduled"
+
+
+class SavedLocationCreate(BaseModel):
+    label: str
+    address: str
+    lat: float
+    lon: float
+    is_primary: bool = False
+
+    @field_validator("label")
+    @classmethod
+    def validate_label(cls, v: str) -> str:
+        return _sanitize_text(v, "label", 1, 50)
+
+    @field_validator("address")
+    @classmethod
+    def validate_address(cls, v: str) -> str:
+        return _sanitize_text(v, "address", 1, 300)
+
+    @field_validator("lat", "lon", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: object, info) -> object:
+        return _reject_bool_coord(v, info.field_name)
+
+    @field_validator("lat")
+    @classmethod
+    def validate_lat(cls, v: float) -> float:
+        return _validate_finite_coord(v, "lat", -90.0, 90.0)
+
+    @field_validator("lon")
+    @classmethod
+    def validate_lon(cls, v: float) -> float:
+        return _validate_finite_coord(v, "lon", -180.0, 180.0)
+
+
+class SavedLocationUpdate(BaseModel):
+    label: Optional[str] = None
+    address: Optional[str] = None
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    is_primary: Optional[bool] = None
+
+    @field_validator("label")
+    @classmethod
+    def validate_label(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return _sanitize_text(v, "label", 1, 50)
+
+    @field_validator("address")
+    @classmethod
+    def validate_address(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return _sanitize_text(v, "address", 1, 300)
+
+    @field_validator("lat", "lon", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: object, info) -> object:
+        if v is None:
+            return None
+        return _reject_bool_coord(v, info.field_name)
+
+    @field_validator("lat")
+    @classmethod
+    def validate_lat(cls, v: Optional[float]) -> Optional[float]:
+        if v is None:
+            return None
+        return _validate_finite_coord(v, "lat", -90.0, 90.0)
+
+    @field_validator("lon")
+    @classmethod
+    def validate_lon(cls, v: Optional[float]) -> Optional[float]:
+        if v is None:
+            return None
+        return _validate_finite_coord(v, "lon", -180.0, 180.0)
+
+    @model_validator(mode="after")
+    def validate_paired_coords(self) -> "SavedLocationUpdate":
+        if (self.lat is None) != (self.lon is None):
+            raise ValueError("lat and lon must both be provided together when updating coordinates")
+        return self
+
+
+class SavedLocationResponse(BaseModel):
+    id: str
+    user_id: str
+    label: str
+    address: str
+    lat: float
+    lon: float
+    is_primary: bool
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class ProfileUpdateRequest(BaseModel):
+    display_name: str
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_display_name(cls, v: str) -> str:
+        return _sanitize_text(v, "display_name", 1, 60)
+
+
+class ProfileResponse(BaseModel):
+    id: str
+    username: str
+    display_name: Optional[str] = None
+    created_at: Optional[str] = None
+    saved_locations: list[SavedLocationResponse] = []
