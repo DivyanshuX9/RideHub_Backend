@@ -549,7 +549,7 @@ async def google_callback(
         return RedirectResponse(f"{frontend_origin}/login?error=oauth_denied")
 
     if not code:
-        return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
+        return RedirectResponse(f"{frontend_origin}/login?error=oauth_missing_code")
 
     if not _verify_oauth_state(state):
         return RedirectResponse(f"{frontend_origin}/login?error=invalid_state")
@@ -557,7 +557,7 @@ async def google_callback(
     client_id = (GOOGLE_CLIENT_ID or "").strip()
     client_secret = (GOOGLE_CLIENT_SECRET or "").strip()
     if not client_id or not client_secret:
-        return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
+        return RedirectResponse(f"{frontend_origin}/login?error=oauth_not_configured")
 
     effective_backend = _effective_backend_url(request)
 
@@ -574,26 +574,26 @@ async def google_callback(
                 },
             )
             if not token_res.is_success:
-                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_token_failed")
 
             token_data = token_res.json()
             access_token = token_data.get("access_token") if isinstance(token_data, dict) else None
             if not access_token:
-                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_no_access_token")
 
             user_res = await client.get(
                 "https://www.googleapis.com/oauth2/v2/userinfo",
                 headers={"Authorization": f"Bearer {access_token}"},
             )
             if not user_res.is_success:
-                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_userinfo_failed")
 
             guser = user_res.json()
             if not isinstance(guser, dict):
-                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_userinfo_failed")
             email = guser.get("email", "")
             if not email or guser.get("verified_email") is not True:
-                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_email_unverified")
 
             username = _google_username_for_email(email)
 
@@ -603,7 +603,7 @@ async def google_callback(
                 params={"username": f"eq.{username}", "select": "id,username"},
             )
             if status != 200:
-                return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
+                return RedirectResponse(f"{frontend_origin}/login?error=oauth_db_failed")
 
             if rows:
                 user = rows[0]
@@ -620,10 +620,10 @@ async def google_callback(
                         params={"username": f"eq.{username}", "select": "id,username"},
                     )
                     if status != 200 or not rows:
-                        return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
+                        return RedirectResponse(f"{frontend_origin}/login?error=oauth_db_failed")
                     user = rows[0]
                 elif status not in (200, 201) or not created:
-                    return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
+                    return RedirectResponse(f"{frontend_origin}/login?error=oauth_db_failed")
                 else:
                     user = created[0]
 
@@ -631,7 +631,7 @@ async def google_callback(
             query = urlencode({"oauth_code": oauth_code})
             return RedirectResponse(f"{frontend_origin}/login?{query}")
     except Exception:
-        return RedirectResponse(f"{frontend_origin}/login?error=oauth_failed")
+        return RedirectResponse(f"{frontend_origin}/login?error=oauth_exception")
 
 
 @router.post("/exchange")
