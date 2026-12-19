@@ -116,6 +116,8 @@ def _normalize_nominatim_items(rows: Any) -> list[dict[str, Any]]:
             "display_name": display_name,
             "lat": lat,
             "lon": lon,
+            "_osm_key": str(row.get("class") or row.get("category") or "").strip().lower(),
+            "_osm_value": str(row.get("type") or "").strip().lower(),
         })
     return out
 
@@ -164,6 +166,8 @@ def _normalize_photon_features(data: Any) -> list[dict[str, Any]]:
             "display_name": display_name,
             "lat": lat,
             "lon": lon,
+            "_osm_key": str(props.get("osm_key") or "").strip().lower(),
+            "_osm_value": str(props.get("osm_value") or "").strip().lower(),
         })
     return out
 
@@ -219,29 +223,65 @@ def _deduplicate_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return deduped
 
 
+_ROAD_HINT_RE = re.compile(
+    r"\b(road|rd|street|st|lane|ln|avenue|ave|marg|highway|bypass|expressway|service road|colony|nagar)\b",
+    re.IGNORECASE,
+)
+
+
+def _relevance_tier(item: dict[str, Any], query: str) -> int:
+    q_low = (query or "").strip().lower()
+    osm_key = item.get("_osm_key", "")
+    osm_val = item.get("_osm_value", "")
+    primary_name = (item.get("display_name") or "").split(",", 1)[0].strip().lower()
+
+    if "airport" in q_low or "aerodrome" in q_low:
+        if osm_key == "aeroway" and osm_val in ("aerodrome", "terminal", "helipad"):
+            return 0
+        if osm_key == "military" and osm_val == "airfield":
+            return 0
+        if osm_key == "highway" or _ROAD_HINT_RE.search(primary_name):
+            return 2
+        return 1
+
+    if any(k in q_low for k in ("metro", "railway", "train station", "bus stand", "bus stop", "bus station")):
+        if osm_key in ("railway", "public_transport") or osm_val in ("station", "halt", "bus_station", "bus_stop"):
+            return 0
+        if osm_key == "highway" or _ROAD_HINT_RE.search(primary_name):
+            return 2
+        return 1
+
+    if osm_key == "highway":
+        return 1
+    return 0
+
+
 def _annotate_and_filter_items(
     items: list[dict[str, Any]],
     center_lat: float,
     center_lon: float,
     radius_km: float,
     local_only: bool,
+    query: str = "",
 ) -> list[dict[str, Any]]:
-    annotated: list[dict[str, Any]] = []
+    ranked: list[tuple[int, int, float, dict[str, Any]]] = []
     for item in items:
         raw_dist = _haversine_km(center_lat, center_lon, item["lat"], item["lon"])
         if local_only and raw_dist > radius_km:
             continue
         is_local = raw_dist <= radius_km
-        annotated.append({
+        tier = _relevance_tier(item, query)
+        public_item = {
             "place_id": item["place_id"],
             "display_name": item["display_name"],
             "lat": item["lat"],
             "lon": item["lon"],
             "distance_km": round(raw_dist, 2),
             "scope": "local" if is_local else "global",
-        })
-    annotated.sort(key=lambda x: (0 if x["scope"] == "local" else 1, x["distance_km"]))
-    return _deduplicate_items(annotated)
+        }
+        ranked.append((0 if is_local else 1, tier, raw_dist, public_item))
+    ranked.sort(key=lambda x: (x[0], x[1], x[2]))
+    return _deduplicate_items([entry[3] for entry in ranked])
 
 
 async def _fetch_search_upstream(
@@ -288,7 +328,7 @@ async def _fetch_search_upstream(
                     phase1_photon_ok = True
                     candidates = _normalize_photon_features(res.json())
                     local_results = _annotate_and_filter_items(
-                        candidates, lat, lon, radius_km, local_only=True
+                        candidates, lat, lon, radius_km, local_only=True, query=q
                     )
                     if local_results:
                         return True, local_results[:limit]
@@ -319,7 +359,7 @@ async def _fetch_search_upstream(
                     if res.status_code == 200:
                         candidates = _normalize_nominatim_items(res.json())
                         local_results = _annotate_and_filter_items(
-                            candidates, lat, lon, radius_km, local_only=True
+                            candidates, lat, lon, radius_km, local_only=True, query=q
                         )
                         if local_results:
                             return True, local_results[:limit]
@@ -351,7 +391,7 @@ async def _fetch_search_upstream(
                     candidates = _normalize_photon_features(res.json())
                     if candidates:
                         annotated = _annotate_and_filter_items(
-                            candidates, lat, lon, radius_km, local_only=False
+                            candidates, lat, lon, radius_km, local_only=False, query=q
                         )
                         return True, annotated[:limit]
             except Exception:
@@ -377,7 +417,7 @@ async def _fetch_search_upstream(
                         candidates = _normalize_nominatim_items(res.json())
                         if candidates:
                             annotated = _annotate_and_filter_items(
-                                candidates, lat, lon, radius_km, local_only=False
+                                candidates, lat, lon, radius_km, local_only=False, query=q
                             )
                             return True, annotated[:limit]
                     elif res.status_code in (429, 503):
